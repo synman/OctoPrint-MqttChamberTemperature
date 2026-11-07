@@ -1,4 +1,4 @@
-[![Usage Statistics](https://github.com/synman/OctoPluginStats/actions/workflows/get-data.yaml/badge.svg)](https://synman.github.io/OctoPluginStats/#bettergrblsupportContainer)
+[![Usage Statistics](https://github.com/synman/OctoPluginStats/actions/workflows/get-data.yaml/badge.svg)](https://synman.github.io/OctoPluginStats/#mqttchambertemperatureContainer)
 # MQTT Chamber Temperature Plugin for Octoprint
 
 Shows an enclosure ("chamber") temperature in OctoPrint from an MQTT topic, and can drive an enclosure heater over MQTT.
