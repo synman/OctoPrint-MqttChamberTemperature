@@ -388,6 +388,7 @@ def run_fuzz_seed(seed):
     style = "percent"
     model_timer = None
     model_off = None
+    last_pct = None
     heat_cmd = 0.0
     stopped = False
     broker_up = True
@@ -425,11 +426,13 @@ def run_fuzz_seed(seed):
                 if enabled:
                     if model_timer is not None and model_off[0] != topic:
                         model_send(*model_off)
+                        last_pct = 0
                         model_timer = None
                     if model_timer is None:
                         model_send(topic, "100" if style == "percent" else "on")
                         model_off = (topic, "0" if style == "percent" else "off")
                         start_run_on = True
+                        last_pct = 100
             if kind == "failed_cancelled":
                 plugin.on_event(Events.PRINT_FAILED, {"reason": "cancelled"})
             else:
@@ -437,6 +440,7 @@ def run_fuzz_seed(seed):
         elif kind == "start":
             if model_timer is not None:
                 model_send(*model_off)
+                last_pct = 0
                 model_timer = None
             plugin.on_event(Events.PRINT_STARTED, {})
         elif kind == "cmd":
@@ -446,25 +450,42 @@ def run_fuzz_seed(seed):
                     model_send(*model_off)
                 model_timer = None
                 model_send(topic, "50" if style == "percent" else "on")
+                last_pct = 50
         elif kind == "fire_current":
             if model_timer is not None:
                 model_timer.fire()
                 model_send(*model_off)
+                last_pct = 0
                 model_timer = None
         elif kind == "fire_old":
             old = [t for t in timers if t is not model_timer and not _is_retry(t)]
             if old:
                 rng.choice(old).fire()
         elif kind == "settings":
+            def off_for(style_name):
+                return "0" if style_name == "percent" else "off"
+
+            def render(pct, style_name):
+                if style_name == "percent":
+                    return str(pct)
+                return "on" if pct > 0 else "off"
+
             new_enabled = not enabled
             new_topic = rng.choice([SET, "f/other"])
             new_style = rng.choice(["percent", "onoff"])
-            # a save that moves the fan topic or disables the fan turns a kept command for the old topic into its off
             changed = new_topic != topic or (enabled and not new_enabled)
-            if changed and topic in undelivered:
-                off_old = "0" if style == "percent" else "off"
-                undelivered[topic] = off_old
-                newest[topic] = off_old
+            if changed:
+                # the kept command for the old topic becomes its off, in the style it was sent with
+                if topic in undelivered:
+                    undelivered[topic] = off_for(style)
+                    newest[topic] = off_for(style)
+                    last_pct = 0
+            elif new_enabled and topic in undelivered:
+                # same topic and still active: the kept command is rendered again under the new style
+                undelivered[topic] = render(last_pct, new_style)
+                newest[topic] = render(last_pct, new_style)
+            if model_timer is not None and model_off[0] == new_topic:
+                model_off = (new_topic, off_for(new_style))
             enabled, topic, style = new_enabled, new_topic, new_style
             save_settings(plugin, dict(fanEnabled=enabled, fanSetTopic=topic, fanPayload=style))
         elif kind == "heat":

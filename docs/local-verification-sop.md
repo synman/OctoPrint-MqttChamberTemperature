@@ -129,6 +129,18 @@ mosquitto_sub -p 18883 -v -t 'test/fan/#'
 | New print during run-on | cancel `long.gcode`, start it again within 12 seconds | `fan/set` gets `80`, then one `0` when the print starts |
 | Manual command during run-on | cancel a print, then `M106 P3 S64` | `fan/set` gets `80`, then `25`, and no later `0` |
 
+### Outage: print end while the broker is down
+
+This checks that the commands the plugin could not send are kept and sent after the broker returns. Use the thermostat settings from above, with `heaterOffOnPrintEnd` on and `fanRunOnMinutes` at `1`. Watch both topics in a terminal: `mosquitto_sub -p 18883 -v -t 'test/chamber/target' -t 'test/fan/set'`.
+
+1. Run `M141 S55`, so the target is 55 and `55` was published.
+2. Stop the broker.
+3. Cancel a print. The print-end shutoff tries to publish `0` to the target topic, and the run-on tries to publish `80` to the fan topic. Both are kept.
+4. Wait about 70 seconds, so the run-on expires while the broker is still down. Its off, `0`, is kept too.
+5. Start the broker.
+
+Pass when `test/chamber/target` gets `0` and `test/fan/set` gets `0` within about 10 seconds of the broker starting, with no restart of OctoPrint. A `0` for the target and a `0` for the fan that appear only after step 5 are the kept commands arriving. Fail if either topic gets nothing, or if a `55` or `80` arrives after the broker is back.
+
 To check an upgrade from before 0.1.0, start once with `_config_version: 2` and `controlHeater: true` in place of `heaterMode`. Afterwards `config.yaml` must read `heaterMode: switch`.
 
 Settings changed through the API take effect immediately, because saving re-reads the configuration; only code changes need an OctoPrint restart. Toggle the setting with `POST $U/api/settings` and `{"plugins":{"mqttchambertemperature":{"heaterOffOnPrintEnd":false}}}`. Set the script with `{"scripts":{"gcode":{"afterPrintDone":"M141 S0"}}}`, and clear it afterwards.

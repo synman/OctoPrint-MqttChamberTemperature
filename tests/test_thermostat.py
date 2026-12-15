@@ -186,12 +186,10 @@ def test_auto_off_does_nothing_when_mode_off():
     assert rig.printer.sent == []
 
 
-def test_empty_target_topic_publishes_nothing_and_warns(caplog):
+def test_empty_target_topic_publishes_nothing_and_passes_m141_to_the_printer():
     rig = make_plugin(thermostat(mqttTargetTopic=""))
-    with caplog.at_level(logging.WARNING):
-        assert m141(rig, "M141 S55") == (None,)
+    assert m141(rig, "M141 S55") is None
     assert rig.mqtt.published == []
-    assert "no target topic" in caplog.text
 
 
 def test_migrate_v2_controlheater_true_becomes_switch(caplog):

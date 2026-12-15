@@ -119,6 +119,8 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         # commands kept for delivery: topic -> newest payload not yet sent
         self._undelivered = {}
         self._retry_timer = None
+        self._retry_failure_logged = False
+        self._raise_logged = set()
         self._stopped = False
 
         # heater: _commanded_target is what the plugin asked for; last_chamber_temp_target is what OctoPrint shows
@@ -290,22 +292,45 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         self.on_after_startup()
         self._reconcile_kept(before)
 
-    # what a kept command must still mean after a save: the heater and fan topics, and the off each would need
+    # what a kept command must still mean after a save: the heater and fan topics, and the payloads each would use
     def _kept_snapshot(self):
         return dict(heater_mode=self.heaterMode, heater_topic=self._heater_topic(), heater_off=self._heater_off_payload(),
-                    fan_active=self._fan_active(), fan_topic=self.fanSetTopic, fan_off=self._fan_payload(0))
+                    heater_on=self.stateOnValue, fan_active=self._fan_active(), fan_topic=self.fanSetTopic,
+                    fan_off=self._fan_payload(0))
 
-    # a save publishes nothing: a kept command for a topic the settings no longer mean becomes that topic's off
+    # a save publishes nothing. A kept command whose topic the settings no longer mean becomes that topic's off; one
+    # whose topic still means the same is rendered again under the current settings
     def _reconcile_kept(self, before):
         with self._heater_lock:
-            if (before["heater_mode"], before["heater_topic"]) != (self.heaterMode, self._heater_topic()):
+            topic = self._heater_topic()
+            if (before["heater_mode"], before["heater_topic"]) != (self.heaterMode, topic):
                 if self._replace_kept(before["heater_topic"], before["heater_off"]):
                     self._commanded_target = 0.0
                     if not self._readback_working():
                         self.last_chamber_temp_target = 0.0
+            elif topic:
+                self._rerender_heater_kept(topic, before["heater_on"])
         with self._fan_lock:
             if before["fan_topic"] != self.fanSetTopic or (before["fan_active"] and not self._fan_active()):
-                self._replace_kept(before["fan_topic"], before["fan_off"])
+                if self._replace_kept(before["fan_topic"], before["fan_off"]):
+                    self.last_fan_commanded = 0
+            elif self._fan_active() and self.last_fan_commanded is not None:
+                self._replace_kept(self.fanSetTopic, self._fan_payload(self.last_fan_commanded))
+            if self._run_on_timer is not None and self._run_on_off[0] == self.fanSetTopic:
+                self._run_on_off = (self.fanSetTopic, self._fan_payload(0))
+
+    # the caller holds _heater_lock; the thermostat renders from the commanded target, and the switch keeps the
+    # word it was sent (hysteresis sends ON or OFF without moving the target)
+    def _rerender_heater_kept(self, topic, old_on):
+        with self._out_lock:
+            kept = self._undelivered.get(topic)
+        if kept is None:
+            return
+        if self.heaterMode == "thermostat":
+            payload = self._format_target(self._commanded_target)
+        else:
+            payload = self.stateOnValue if kept == old_on else self.stateOffValue
+        self._replace_kept(topic, payload)
 
     # True when a kept command for the topic was replaced; the caller holds the heater or fan lock
     def _replace_kept(self, topic, off):
@@ -369,9 +394,11 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
 
     # #~~ ShutdownPlugin mixin
     def on_shutdown(self):
-        self._cancel_run_on()
-        with self._out_lock:
+        # _stopped is set first, and the run-on cancel is in the same hold, so no run-on can start after it
+        with self._fan_lock:
             self._stopped = True
+            self._cancel_run_on_locked()
+        with self._out_lock:
             self._undelivered.clear()
             if self._retry_timer is not None:
                 self._retry_timer.cancel()
@@ -759,19 +786,21 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
     # PrintStarted: a run-on still active is ended with its off
     def _end_run_on(self):
         with self._fan_lock:
-            if self._run_on_timer is None:
+            if self._stopped or self._run_on_timer is None:
                 return
             self._end_run_on_locked()
 
     def _fan_command(self, pct):
         with self._fan_lock:
+            if self._stopped:
+                return
             self._end_run_on_other_topic_locked(self.fanSetTopic)
             self._cancel_run_on_locked()
             self._fan_publish(pct)
 
     def _on_print_end_fan(self):
         with self._fan_lock:
-            if not self._fan_active() or self.fanRunOnMinutes <= 0:
+            if self._stopped or not self._fan_active() or self.fanRunOnMinutes <= 0:
                 return
             self._end_run_on_other_topic_locked(self.fanSetTopic)
             if self._run_on_timer is not None:
@@ -807,12 +836,17 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
                 self._logger.warning("MQTT plugin not available, not sent to [{}]".format(topic))
                 return False
             try:
-                sent = self.mqtt_publish(topic, payload, retained=False) is not False
-            except Exception:
-                self._logger.exception("publish to [{}] raised".format(topic))
-                sent = False
+                sent = self.mqtt_publish(topic, payload, retained=False, qos=1) is not False
+            except Exception as e:
+                # a raise is not a refusal the broker may take later: log once per topic, keep nothing for it
+                if topic not in self._raise_logged:
+                    self._raise_logged.add(topic)
+                    self._logger.warning("publish to [{}] raised, not kept: {}".format(topic, e))
+                self._undelivered.pop(topic, None)
+                return False
 
             if sent:
+                self._raise_logged.discard(topic)
                 if topic in self._undelivered:
                     del self._undelivered[topic]
                     if not self._undelivered:
@@ -822,10 +856,24 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             if topic not in self._undelivered:
                 self._logger.warning("publish to [{}] not sent, kept for retry".format(topic))
             self._undelivered[topic] = payload
-            if self._retry_timer is None:
-                self._retry_timer = self._make_timer(RETRY_SECONDS, self._retry)
-                self._retry_timer.start()
+            self._arm_retry_locked()
             return False
+
+    # the caller holds _out_lock; the timer is assigned only after it started, and a timer that will not start is
+    # logged once and tried again by the next publish
+    def _arm_retry_locked(self):
+        if self._retry_timer is not None:
+            return
+        timer = self._make_timer(RETRY_SECONDS, self._retry)
+        try:
+            timer.start()
+        except Exception as e:
+            if not self._retry_failure_logged:
+                self._retry_failure_logged = True
+                self._logger.warning("retry timer did not start, kept commands wait for the next publish: {}".format(e))
+            return
+        self._retry_failure_logged = False
+        self._retry_timer = timer
 
     # the retry timer: resends every kept command under _out_lock, newest payload per topic, and re-arms while any remain
     def _retry(self):
@@ -833,9 +881,8 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             self._retry_timer = None
             for topic, payload in list(self._undelivered.items()):
                 self._publish(topic, payload)
-            if self._undelivered and self._retry_timer is None:
-                self._retry_timer = self._make_timer(RETRY_SECONDS, self._retry)
-                self._retry_timer.start()
+            if self._undelivered:
+                self._arm_retry_locked()
 
     def _format_target(self, target):
         if target == 0.0:
@@ -930,7 +977,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         if gcode == "M141" and self.heaterMode != "off":
             self._logger.debug("__init__: hook_gcode_sending phase=[{}] cmd=[{}] cmd_type=[{}] gcode=[{}]".format(phase, cmd, cmd_type, gcode))
             value = self._parse_s(cmd)
-            if value is None:
+            if value is None or self._refusal("set_target") is not None:
                 return None
             self._apply_target(value)
             return (None, )

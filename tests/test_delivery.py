@@ -178,18 +178,45 @@ def test_publish_never_passes_queueing_or_retain_flags():
 
     rig.plugin.mqtt_publish = spy
     rig.plugin._publish(TARGET, "5")
-    assert calls == [dict(retained=False)]
+    assert calls == [dict(retained=False, qos=1)]
 
 
-def test_raising_publish_is_kept_and_never_raises_out():
+def test_raising_publish_is_logged_once_with_the_error_and_not_kept(caplog):
     rig = heater_rig()
     factory = Factory(rig.plugin)
-    rig.mqtt.error = RuntimeError("broker gone")
-    assert rig.plugin._publish(TARGET, "55") is False
+    rig.mqtt.error = RuntimeError("invalid topic")
+    with caplog.at_level(logging.WARNING):
+        assert rig.plugin._publish(TARGET, "55") is False
+        assert rig.plugin._publish(TARGET, "56") is False
+    assert rig.plugin._undelivered == {}
+    assert retry_timers(factory.timers) == []
+    lines = [r for r in caplog.records if "raised, not kept" in r.getMessage()]
+    assert len(lines) == 1
+    assert "invalid topic" in lines[0].getMessage()
+    assert lines[0].exc_info is None
+
+
+def test_raising_publish_drops_the_kept_command_for_its_topic():
+    rig = heater_rig()
+    rig.mqtt.connected = False
+    heat_to(rig, 55)
     assert rig.plugin._undelivered == {TARGET: "55"}
-    rig.mqtt.error = None
-    reconnect_and_retry(rig, factory)
-    assert rig.mqtt.published == [(TARGET, "55")]
+    rig.mqtt.connected = True
+    rig.mqtt.error = RuntimeError("wildcard in topic")
+    heat_to(rig, 40)
+    assert rig.plugin._undelivered == {}
+
+
+def test_raising_publish_is_logged_again_after_it_succeeds_once(caplog):
+    rig = heater_rig()
+    rig.mqtt.error = RuntimeError("bad")
+    with caplog.at_level(logging.WARNING):
+        rig.plugin._publish(TARGET, "1")
+        rig.mqtt.error = None
+        rig.plugin._publish(TARGET, "2")
+        rig.mqtt.error = RuntimeError("bad")
+        rig.plugin._publish(TARGET, "3")
+    assert len([r for r in caplog.records if "raised, not kept" in r.getMessage()]) == 2
 
 
 def test_missing_mqtt_plugin_stores_nothing_and_returns_false(caplog):
@@ -276,7 +303,8 @@ def test_failed_heater_message_does_not_stop_the_fan_run_on():
     heat_to(rig, 40)
     rig.mqtt.error = RuntimeError("broker gone")
     rig.plugin.on_event(Events.PRINT_DONE, {})
-    assert rig.plugin._undelivered == {TARGET: "0", FSET: "100"}
+    # a raise is not kept, so only the refused-then-stored path would be retried; the run-on still starts
+    assert rig.plugin._undelivered == {}
     assert rig.plugin._run_on_timer is factory.timers[-1]
     assert factory.timers[-1].started is True
 
@@ -877,3 +905,231 @@ def test_migration_falsy_or_unknown_controlheater_means_off(stored):
     rig = make_plugin({"controlHeater": stored})
     rig.plugin.on_settings_migrate(3, 2)
     assert rig.plugin._settings.data["heaterMode"] == "off"
+
+
+# ---- 11. a kept command is rendered again under the current settings when its topic still means the same
+
+def test_fahrenheit_kept_target_is_rendered_again_when_fahrenheit_is_unticked():
+    rig = heater_rig(targetFahrenheit=True)
+    factory = Factory(rig.plugin)
+    rig.mqtt.connected = False
+    heat_to(rig, 55)
+    assert rig.plugin._undelivered == {TARGET: "131"}
+
+    save_settings(rig.plugin, dict(targetFahrenheit=False))
+    assert rig.mqtt.published == []
+    assert rig.plugin._undelivered == {TARGET: "55"}
+
+    reconnect_and_retry(rig, factory)
+    assert rig.mqtt.published == [(TARGET, "55")]
+
+
+def test_switch_kept_on_is_rendered_again_when_the_on_value_changes():
+    rig = make_plugin(dict(SWITCH_SETTINGS))
+    factory = Factory(rig.plugin)
+    rig.mqtt.connected = False
+    rig.plugin.hook_gcode_sending(None, "queuing", "M141 S40", None, "M141")
+    assert rig.plugin._undelivered == {REQ: "on"}
+
+    save_settings(rig.plugin, dict(stateOnValue="ON", stateOffValue="OFF"))
+    assert rig.plugin._undelivered == {REQ: "ON"}
+
+    reconnect_and_retry(rig, factory)
+    assert rig.mqtt.published == [(REQ, "ON")]
+
+
+def test_switch_kept_off_is_rendered_again_when_the_off_value_changes():
+    rig = make_plugin(dict(SWITCH_SETTINGS))
+    factory = Factory(rig.plugin)
+    rig.mqtt.connected = False
+    rig.plugin.hook_gcode_sending(None, "queuing", "M141 S0", None, "M141")
+    assert rig.plugin._undelivered == {REQ: "off"}
+
+    save_settings(rig.plugin, dict(stateOffValue="OFF"))
+    assert rig.plugin._undelivered == {REQ: "OFF"}
+
+
+def test_kept_fan_percent_becomes_onoff_when_the_style_changes():
+    rig = make_plugin(fan_settings())
+    factory = Factory(rig.plugin)
+    rig.mqtt.connected = False
+    send(rig, "M106 P1 S128", "M106")
+    assert rig.plugin._undelivered == {FSET: "50"}
+
+    save_settings(rig.plugin, dict(fanPayload="onoff", fanOnValue="ON"))
+    assert rig.plugin._undelivered == {FSET: "ON"}
+
+    reconnect_and_retry(rig, factory)
+    assert rig.mqtt.published == [(FSET, "ON")]
+
+
+def test_kept_onoff_becomes_percent_of_the_last_commanded_speed():
+    rig = make_plugin(fan_settings(fanPayload="onoff"))
+    rig.mqtt.connected = False
+    send(rig, "M106 P1 S128", "M106")
+    assert rig.plugin._undelivered == {FSET: "on"}
+
+    save_settings(rig.plugin, dict(fanPayload="percent"))
+    assert rig.plugin._undelivered == {FSET: "50"}
+
+
+def test_kept_fan_command_renders_a_changed_on_value_in_onoff_style():
+    rig = make_plugin(fan_settings(fanPayload="onoff", fanOnValue="on"))
+    rig.mqtt.connected = False
+    send(rig, "M106 P1 S128", "M106")
+    save_settings(rig.plugin, dict(fanOnValue="ON"))
+    assert rig.plugin._undelivered == {FSET: "ON"}
+
+
+def test_active_run_on_off_is_rendered_again_for_an_unchanged_topic():
+    rig = make_plugin(fan_settings(fanRunOnMinutes=10))
+    factory = Factory(rig.plugin)
+    rig.plugin.on_event(Events.PRINT_DONE, {})
+    assert rig.mqtt.published == [(FSET, "100")]
+
+    save_settings(rig.plugin, dict(fanPayload="onoff"))
+    factory.timers[0].fire()
+    assert rig.mqtt.published == [(FSET, "100"), (FSET, "off")]
+
+
+def test_run_on_off_for_a_moved_topic_keeps_its_stored_payload():
+    rig = make_plugin(fan_settings(fanRunOnMinutes=10))
+    factory = Factory(rig.plugin)
+    rig.plugin.on_event(Events.PRINT_DONE, {})
+    save_settings(rig.plugin, dict(fanSetTopic=FSET2, fanPayload="onoff"))
+    factory.timers[0].fire()
+    assert rig.mqtt.published == [(FSET, "100"), (FSET, "0")]
+
+
+def test_kept_fan_command_for_a_moved_topic_becomes_the_old_off_and_zeroes_the_commanded_speed():
+    rig = make_plugin(fan_settings(fanPayload="onoff", fanOffValue="OFF"))
+    rig.mqtt.connected = False
+    send(rig, "M106 P1 S128", "M106")
+    save_settings(rig.plugin, dict(fanSetTopic=FSET2))
+    assert rig.plugin._undelivered == {FSET: "OFF"}
+    assert rig.plugin.last_fan_commanded == 0
+
+
+def test_moved_back_topic_does_not_resurrect_a_speed_from_the_replaced_command():
+    rig = make_plugin(fan_settings())
+    rig.mqtt.connected = False
+    send(rig, "M106 P1 S128", "M106")
+    save_settings(rig.plugin, dict(fanSetTopic=FSET2))
+    save_settings(rig.plugin, dict(fanSetTopic=FSET))
+    assert rig.plugin._undelivered == {FSET: "0"}
+
+
+# ---- 12. M141 goes to the printer when nothing can be sent, and publishes nothing
+
+def test_m141_with_an_empty_requested_state_topic_passes_through():
+    rig = make_plugin(dict(SWITCH_SETTINGS, mqttRequestedStateTopic=""))
+    assert rig.plugin.hook_gcode_sending(None, "queuing", "M141 S40", None, "M141") is None
+    assert rig.mqtt.published == []
+    assert rig.plugin.last_chamber_temp_target == 0.0
+
+
+def test_m141_with_an_empty_target_topic_passes_through():
+    rig = make_plugin(dict(HEAT, mqttTargetTopic=""))
+    assert rig.plugin.hook_gcode_sending(None, "queuing", "M141 S40", None, "M141") is None
+    assert rig.mqtt.published == []
+
+
+def test_m141_with_no_mqtt_plugin_passes_through():
+    rig = make_plugin(dict(HEAT), mqtt=None)
+    assert rig.plugin.hook_gcode_sending(None, "queuing", "M141 S40", None, "M141") is None
+    assert rig.plugin.last_chamber_temp_target == 0.0
+
+
+def test_m141_that_can_be_sent_is_still_swallowed():
+    rig = make_plugin(dict(HEAT))
+    assert rig.plugin.hook_gcode_sending(None, "queuing", "M141 S40", None, "M141") == (None,)
+    assert rig.mqtt.published == [(TARGET, "40")]
+
+
+# ---- 13. the retry timer is assigned only after it started
+
+def test_retry_timer_that_will_not_start_is_logged_once_and_the_next_publish_arms_it(caplog):
+    rig = heater_rig()
+    factory = Factory(rig.plugin, start_error=RuntimeError("no threads"))
+    rig.mqtt.connected = False
+    with caplog.at_level(logging.WARNING):
+        assert rig.plugin._publish(TARGET, "55") is False
+        assert rig.plugin._publish(TARGET, "56") is False
+    assert rig.plugin._retry_timer is None
+    assert rig.plugin._undelivered == {TARGET: "56"}
+    assert caplog.text.count("retry timer did not start") == 1
+
+    factory.start_error = None
+    assert rig.plugin._publish(TARGET, "57") is False
+    assert rig.plugin._retry_timer is not None
+    assert rig.plugin._retry_timer.started is True
+
+
+def test_retry_start_failure_is_logged_again_after_a_success(caplog):
+    rig = heater_rig()
+    factory = Factory(rig.plugin, start_error=RuntimeError("no threads"))
+    rig.mqtt.connected = False
+    with caplog.at_level(logging.WARNING):
+        rig.plugin._publish(TARGET, "1")
+        factory.start_error = None
+        rig.plugin._publish(TARGET, "2")
+        assert rig.plugin._retry_timer is not None
+        factory.start_error = RuntimeError("no threads again")
+        factory.timers[-1].fire()
+    assert rig.plugin._retry_timer is None
+    assert caplog.text.count("retry timer did not start") == 2
+
+
+def test_helper_set_target_does_not_raise_when_the_retry_timer_will_not_start():
+    rig = heater_rig()
+    Factory(rig.plugin, start_error=RuntimeError("no threads"))
+    rig.mqtt.connected = False
+    assert rig.plugin.helper_set_target(55) is True
+    assert rig.plugin._undelivered == {TARGET: "55"}
+
+
+# ---- 14. shutdown: no run-on starts after it, even when the print end comes straight after
+
+def test_print_done_after_shutdown_starts_no_run_on_and_publishes_nothing():
+    rig = make_plugin(dict(HEAT, **fan_settings(fanRunOnMinutes=10)))
+    factory = Factory(rig.plugin)
+    rig.plugin.on_shutdown()
+    before = list(rig.mqtt.published)
+    rig.plugin.on_event(Events.PRINT_DONE, {})
+    assert factory.timers == []
+    assert rig.mqtt.published == before
+    assert rig.plugin._run_on_timer is None
+
+
+def test_fan_entry_points_check_stopped_inside_the_fan_lock():
+    rig = make_plugin(fan_settings(fanRunOnMinutes=10))
+    factory = Factory(rig.plugin)
+    rig.plugin.on_shutdown()
+    rig.plugin._on_print_end_fan()
+    rig.plugin._fan_command(50)
+    assert factory.timers == []
+    assert rig.mqtt.published == []
+    assert rig.plugin.last_fan_commanded is None
+
+    class StaleTimer(object):
+        cancelled = False
+
+        def cancel(self):
+            self.cancelled = True
+
+    stale = StaleTimer()
+    rig.plugin._run_on_timer = stale
+    rig.plugin._run_on_off = (FSET, "0")
+    rig.plugin._end_run_on()
+    assert rig.mqtt.published == []
+    assert rig.plugin._run_on_timer is stale and not stale.cancelled
+
+
+def test_print_end_after_shutdown_changes_no_heater_state():
+    rig = heater_rig()
+    heat_to(rig, 40)
+    rig.plugin.on_shutdown()
+    rig.plugin.on_event(Events.PRINT_DONE, {})
+    assert rig.plugin._commanded_target == 40.0
+    assert rig.plugin.last_chamber_temp_target == 40.0
+    assert rig.mqtt.published == [(TARGET, "40")]

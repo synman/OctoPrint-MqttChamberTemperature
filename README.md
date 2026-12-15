@@ -82,6 +82,8 @@ if helpers:
     helpers["set_fan"](60)      # False when the exhaust fan is not enabled
 ```
 
+A command the MQTT client rejects outright, such as one for a malformed topic, is logged and dropped, and the helper still returns `True`.
+
 The same operations are available over the API at `/api/plugin/mqttchambertemperature`. A `GET` returns the state. A `POST` with `command` set to `set_target` (field `target`) or `set_fan` (field `percent`) runs the command and returns the state. The POST needs the OctoPrint Control permission, and it answers 400 for a bad value, 409 with a reason when the command is refused, and 403 without the permission.
 
 ```

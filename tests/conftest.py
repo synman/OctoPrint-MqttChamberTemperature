@@ -78,9 +78,12 @@ class FakeMqtt(object):
         self.error = None
 
     # the real signature of octoprint_mqtt's mqtt_publish; the plugin must always pass retained=False
-    def publish(self, topic, payload, retained=None, qos=0, allow_queueing=False, raw_data=False):
+    def publish(self, topic, payload, retained=None, qos=None, allow_queueing=False, raw_data=False):
         if retained is not False:
             raise AssertionError("publish must pass retained=False, got {!r}".format(retained))
+        # every command goes out at QoS 1, so paho re-sends it after a reconnect
+        if qos != 1:
+            raise AssertionError("publish must pass qos=1, got {!r}".format(qos))
         if self.error is not None:
             raise self.error
         if not self.connected:
