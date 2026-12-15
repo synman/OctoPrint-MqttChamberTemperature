@@ -188,8 +188,8 @@ If no chamber temperature appears, check in this order:
 
 ## OctoPrint 2.0
 
-Tested against OctoPrint 2.0.0rc5 (a release candidate, not 2.0.0 final) with its virtual printer and the bundled serial connector. That run covered version 0.0.4rc1: monitoring, heater control, pause handling, the print-end shutoff and the GCODE-script alternative all worked. The 0.1.0 features were tested on OctoPrint 1.11.8 only. Not yet tested: 2.0.0 final, 2.1, and real hardware on 2.0. Notes:
+Tested on OctoPrint 2.0.3 with its virtual printer and the bundled serial connector, alongside 1.11.8. The test suite passes on both. On 2.0.3 these all worked: the settings upgrade from before 0.1.0, Switch control with pause handling and the print-end shutoff, Thermostat mode with a read-back, extra readings, the exhaust fan with run-on, the API, the settings page, and delivery of kept commands after a broker outage. Not yet tested: 2.1, and real hardware on 2.0. Notes:
 
 - Installing from the release zip, which is what Software Update does, works on 2.0. A development install with `pip install -e .` fails on 2.0. See the [local verification SOP](local-verification-sop.md) for the workaround.
 - OctoPrint 2.0 logs a warning at startup that this plugin's templates are not autoescaped. It does not affect function on 2.0. OctoPrint 2.1.0 will enforce autoescaping, so the settings page needs a review before 2.1.
-- Printers that use a non-serial connector in 2.0 have not been tested. The `M141` hook may not fire there.
+- Printers that use a non-serial connector in 2.0 have not been tested. The `M141` and `M106` hooks may not fire there.
