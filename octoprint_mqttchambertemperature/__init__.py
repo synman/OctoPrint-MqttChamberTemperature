@@ -11,8 +11,11 @@ from octoprint.logging.handlers import CleaningTimedRotatingFileHandler
 import logging
 import logging.handlers
 
+import octoprint.access.permissions
 import octoprint.plugin
+import flask
 import json
+import math
 import re
 import threading
 import time
@@ -20,6 +23,18 @@ from jsonpath_ng import jsonpath, parse
 
 READING_KEY_RE = r"[A-Za-z][A-Za-z0-9_]*"
 RESERVED_KEY_RE = r"(T\d*|B|C)"
+
+def _finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("not a finite number: {!r}".format(value))
+    return number
+
+def _helper_number(value):
+    # a JSON boolean is a number to Python, but never a temperature or a percent here
+    if isinstance(value, bool):
+        raise ValueError("boolean is not a number: {!r}".format(value))
+    return _finite_float(value)
 
 class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
                               octoprint.plugin.TemplatePlugin,
@@ -48,6 +63,8 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         self.last_chamber_temp = 0.0
         self.last_chamber_temp_target = 0.0
         self.last_chamber_state = ""
+        # monotonic time of the last chamber temperature message, or None until one arrives
+        self._chamber_ts = None
 
         self.mqttTempTopic = ""
         self.mqttStateTopic = ""
@@ -292,8 +309,97 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
 
 
     # ~ SimpleApiPlugin
+    def is_api_protected(self):
+        return True
+
+    def get_api_commands(self):
+        return dict(set_target=["target"], set_fan=["percent"])
+
     def on_api_get(self, request):
-        return "this space intentionally left blank (for now)\n"
+        return flask.jsonify(self.helper_state())
+
+    def on_api_command(self, command, data):
+        if not octoprint.access.permissions.Permissions.CONTROL.can():
+            flask.abort(403)
+        try:
+            if command == "set_target":
+                accepted = self.helper_set_target(data.get("target"))
+            elif command == "set_fan":
+                accepted = self.helper_set_fan(data.get("percent"))
+            else:
+                return flask.jsonify(error="unknown command [{}]".format(command)), 400
+        except (ValueError, TypeError) as e:
+            return flask.jsonify(error=str(e)), 400
+        if not accepted:
+            return flask.jsonify(error=self._refusal(command)), 409
+        return flask.jsonify(self.helper_state())
+
+    # the one place that decides whether a helper command is refused: the reason, or None when it may run
+    def _refusal(self, command):
+        if self.mqtt_publish is None:
+            return "the MQTT plugin is not available"
+        if command == "set_target":
+            if self.heaterMode == "off":
+                return "heater mode is off"
+            if self.heaterMode == "thermostat" and not self.mqttTargetTopic:
+                return "no target topic is set"
+            if self.heaterMode == "switch" and not self.mqttRequestedStateTopic:
+                return "no requested state topic is set"
+            return None
+        if not self._fan_active():
+            return "exhaust fan is not enabled"
+        return None
+
+    # ~ helpers for other plugins and scripts; each returns plain values and runs the same code as the G-code path
+    def helper_state(self):
+        now = self._now()
+        max_age = self.readingMaxAge
+        chamber_ts = self._chamber_ts
+        fan_read = self._fan_read
+        heater_mode = self.heaterMode
+        defs = self._reading_defs
+
+        readings = {}
+        for key, reading in defs.items():
+            entry = self._readings.get(key)
+            if entry is None:
+                readings[key] = dict(label=reading["label"], value=None, age=None, fresh=False)
+            else:
+                value, received = entry
+                readings[key] = dict(label=reading["label"], value=value,
+                                     age=round(now - received, 1), fresh=now - received <= max_age)
+
+        fan_percent = None
+        fan_age = None
+        if fan_read is not None:
+            percent, received = fan_read
+            fan_age = round(now - received, 1)
+            if now - received <= max_age:
+                fan_percent = percent
+
+        return dict(
+            chamber=dict(actual=None if chamber_ts is None else self.last_chamber_temp,
+                         target=self.last_chamber_temp_target,
+                         age=None if chamber_ts is None else round(now - chamber_ts, 1)),
+            heater=dict(mode=heater_mode,
+                        state=self.last_chamber_state if heater_mode == "switch" else None),
+            readings=readings,
+            fan=dict(enabled=self._fan_active(), percent=fan_percent,
+                     commanded=self.last_fan_commanded, age=fan_age))
+
+    def helper_set_target(self, target):
+        value = _helper_number(target)
+        if self._refusal("set_target") is not None:
+            return False
+        self._apply_target(value)
+        return True
+
+    def helper_set_fan(self, percent):
+        value = _helper_number(percent)
+        if self._refusal("set_fan") is not None:
+            return False
+        self._fan_command(int(round(value)))
+        return True
 
 
     def on_mqtt_subscription(self, topic, message, retained=None, qos=None, *args, **kwargs):
@@ -339,14 +445,15 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
                 self._logger.error("The jsonpath {expr} does not match in {msg}".format(expr = self.jsonPath, msg = message))
                 return
 
-            temperature = float(match[0].value)
+            temperature = _finite_float(match[0].value)
         else:
-            temperature = float(message)
+            temperature = _finite_float(message)
 
         if self.convertFromFahrenheit:
             temperature = (temperature - 32.0) / 1.8
 
         self.last_chamber_temp = round(temperature, 2)
+        self._chamber_ts = self._now()
 
         if self.heaterMode == "switch":
             if self.last_chamber_temp > self.last_chamber_temp_target and self.last_chamber_state == self.stateOnValue:
@@ -370,7 +477,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         elif raw == self.fanOffValue:
             value = 0
         else:
-            value = float(raw)
+            value = _finite_float(raw)
         self._fan_read = (round(value, 1), self._now())
 
     def _on_target_message(self, message):
@@ -390,7 +497,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         return matches[0].value
 
     def _read_value(self, message, field):
-        return float(self._extract_value(message, field))
+        return _finite_float(self._extract_value(message, field))
 
     def _now(self):
         return time.monotonic()
@@ -443,7 +550,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             if problem:
                 self._logger.warning("skipping extra reading [{}]: {}".format(key, problem))
                 continue
-            reading = dict(key=key, topic=topic, field=field, fahrenheit=entry.get("fahrenheit"))
+            reading = dict(key=key, label=entry.get("label", ""), topic=topic, field=field, fahrenheit=entry.get("fahrenheit"))
             defs[key] = reading
             self._add_reader(readers, topic, self._make_reading_handler(reading))
 
@@ -666,3 +773,8 @@ def __plugin_load__():
         { "octoprint.comm.protocol.temperatures.received": __plugin_implementation__.on_temperatures_received,
           "octoprint.comm.protocol.gcode.sending": __plugin_implementation__.hook_gcode_sending,
           "octoprint.plugin.softwareupdate.check_config": __plugin_implementation__.get_update_information }
+
+    global __plugin_helpers__
+    __plugin_helpers__ = dict(state=__plugin_implementation__.helper_state,
+                              set_target=__plugin_implementation__.helper_set_target,
+                              set_fan=__plugin_implementation__.helper_set_fan)
