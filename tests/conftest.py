@@ -19,7 +19,7 @@ class FakeSettings(object):
         self.data = dict(values)
 
     def get(self, path, *args, **kwargs):
-        return self.data[path[0]]
+        return self.data.get(path[0])
 
     def get_boolean(self, path, *args, **kwargs):
         return bool(self.get(path))

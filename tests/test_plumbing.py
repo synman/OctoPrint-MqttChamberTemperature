@@ -12,7 +12,7 @@ SET = "t/set"
 
 
 def heater_settings(**extra):
-    values = dict(mqttTempTopic=TEMP, mqttStateTopic=STATE, mqttRequestedStateTopic=SET, controlHeater=True)
+    values = dict(mqttTempTopic=TEMP, mqttStateTopic=STATE, mqttRequestedStateTopic=SET, heaterMode="switch")
     values.update(extra)
     return values
 
@@ -46,7 +46,7 @@ def test_gcode_hook_turns_heater_on_and_off():
 
 
 def test_gcode_hook_ignored_when_heater_control_off():
-    rig = make_plugin({"mqttRequestedStateTopic": SET, "controlHeater": False})
+    rig = make_plugin({"mqttRequestedStateTopic": SET, "heaterMode": "off"})
     assert rig.plugin.hook_gcode_sending(None, "queuing", "M141 S40", None, "M141") is None
     assert rig.mqtt.published == []
 
@@ -139,7 +139,8 @@ def test_auto_off_on_print_end_fires_once():
 
     rig.plugin.on_event("PrintCancelled", {})
     rig.plugin.on_event("PrintFailed", {})
-    assert rig.printer.sent == ["M141 S0"]
+    assert rig.printer.sent == []
+    assert rig.mqtt.published[-1] == (SET, "off")
 
 
     off = make_plugin(heater_settings(heaterOffOnPrintEnd=False))
@@ -159,20 +160,20 @@ def test_empty_topics_are_never_subscribed():
 
 
 def test_state_topic_not_subscribed_when_heater_control_off():
-    rig = make_plugin({"mqttTempTopic": TEMP, "mqttStateTopic": STATE, "controlHeater": False})
+    rig = make_plugin({"mqttTempTopic": TEMP, "mqttStateTopic": STATE, "heaterMode": "off"})
     assert [t for t, _ in rig.mqtt.subscribed] == [TEMP]
     assert STATE not in rig.plugin._readers
 
 
 def test_settings_save_unsubscribes_when_only_state_topic_set():
-    rig = make_plugin({"mqttTempTopic": "", "mqttStateTopic": STATE, "controlHeater": True})
+    rig = make_plugin({"mqttTempTopic": "", "mqttStateTopic": STATE, "heaterMode": "switch"})
     with mock.patch.object(octoprint.plugin.SettingsPlugin, "on_settings_save", new=lambda self, data: None):
         rig.plugin.on_settings_save({})
     assert rig.mqtt.unsubscribed == [rig.plugin.on_mqtt_subscription]
 
 
 def test_settings_save_does_not_unsubscribe_when_no_topic_set():
-    rig = make_plugin({"mqttTempTopic": "", "mqttStateTopic": "", "controlHeater": True})
+    rig = make_plugin({"mqttTempTopic": "", "mqttStateTopic": "", "heaterMode": "switch"})
     with mock.patch.object(octoprint.plugin.SettingsPlugin, "on_settings_save", new=lambda self, data: None):
         rig.plugin.on_settings_save({})
     assert rig.mqtt.unsubscribed == []
@@ -186,7 +187,7 @@ def test_state_message_accepts_str_payload():
 
 
 def test_heater_loop_publishes_nothing_when_control_off():
-    rig = make_plugin({"mqttTempTopic": TEMP, "mqttRequestedStateTopic": SET, "controlHeater": False})
+    rig = make_plugin({"mqttTempTopic": TEMP, "mqttRequestedStateTopic": SET, "heaterMode": "off"})
     rig.plugin.last_chamber_temp_target = 40.0
 
     rig.plugin.last_chamber_state = "off"
@@ -225,3 +226,10 @@ def test_temperature_rounded_to_two_decimals():
     rig = make_plugin({"mqttTempTopic": TEMP})
     deliver(rig.plugin, TEMP, b"30.126")
     assert rig.plugin.on_temperatures_received(None, {})["C"][0] == 30.13
+
+
+def test_json_parsing_without_a_path_logs_and_keeps_last_value(caplog):
+    rig = make_plugin({"mqttTempTopic": TEMP, "parseJson": True, "jsonPath": ""})
+    deliver(rig.plugin, TEMP, b'{"t": 31.5}')
+    assert rig.plugin.last_chamber_temp == 0.0
+    assert "no jsonpath configured" in caplog.text

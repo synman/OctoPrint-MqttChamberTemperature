@@ -66,12 +66,15 @@
 
 		<h5><b>Temperature Control</b></h5>
 
+		<label class="control-label">Heater Control</label>
 		<div class="controls">
-			<label class="checkbox">
-				<input type="checkbox" data-bind="checked: settings.plugins.mqttchambertemperature.controlHeater"> Control Temperature
-			</label>
-		</div>	
-<!-- ko if: settings.plugins.mqttchambertemperature.controlHeater -->
+			<select data-bind="value: settings.plugins.mqttchambertemperature.heaterMode">
+				<option value="off">Off</option>
+				<option value="switch">Switch heater on/off</option>
+				<option value="thermostat">Send target to a thermostat</option>
+			</select>
+		</div>
+<!-- ko if: settings.plugins.mqttchambertemperature.heaterMode() == 'switch' -->
 
 		<br/>
 
@@ -109,11 +112,6 @@
 			</label>
 		</div>
 
-		<div class="controls">
-			<label class="checkbox">
-				<input type="checkbox" data-bind="checked: settings.plugins.mqttchambertemperature.heaterOffOnPrintEnd"> Turn Heater Off When Print Ends (done, failed or cancelled)
-			</label>
-		</div>
 	<!-- ko ifnot: settings.plugins.mqttchambertemperature.oneShotHeating -->
 
 		<br/>
@@ -123,6 +121,57 @@
 			<input type="text" class="input-mini" style="width: 50px" data-bind="numeric, value: settings.plugins.mqttchambertemperature.heaterHysteresis, event: { focus: function(d, e) {$root.handleFocus(e, 'target', $data)} }"> &deg;
 		</div>
 	<!-- /ko -->
+<!-- /ko -->
+<!-- ko if: settings.plugins.mqttchambertemperature.heaterMode() == 'thermostat' -->
+
+			<br/>
+
+			<label class="control-label">Target Topic</label>
+			<div class="controls">
+				<input type="text" class="input-mini" style="width: 500px" data-bind="value: settings.plugins.mqttchambertemperature.mqttTargetTopic, event: { focus: function(d, e) {$root.handleFocus(e, 'target', $data)} }">
+			</div>
+
+			<br/>
+
+			<div class="controls">
+				<label class="checkbox">
+					<input type="checkbox" data-bind="checked: settings.plugins.mqttchambertemperature.targetWholeNumbers"> Send whole numbers
+				</label>
+			</div>
+
+			<div class="controls">
+				<label class="checkbox">
+					<input type="checkbox" data-bind="checked: settings.plugins.mqttchambertemperature.targetFahrenheit"> Thermostat uses Fahrenheit
+				</label>
+			</div>
+
+			<br/>
+
+			<label class="control-label">Target Read-back Topic (optional)</label>
+			<div class="controls">
+				<input type="text" class="input-mini" style="width: 500px" data-bind="value: settings.plugins.mqttchambertemperature.targetReadTopic, event: { focus: function(d, e) {$root.handleFocus(e, 'target', $data)} }">
+			</div>
+
+			<br/>
+
+			<label class="control-label">Read-back JSONPATH (optional, empty means a plain number)</label>
+			<div class="controls">
+				<input type="text" class="input-mini" style="width: 500px" data-bind="value: settings.plugins.mqttchambertemperature.targetReadField, event: { focus: function(d, e) {$root.handleFocus(e, 'target', $data)} }">
+			</div>
+
+			<br/>
+
+			<p class="help-block">The thermostat owns its own limits.</p>
+<!-- /ko -->
+<!-- ko if: settings.plugins.mqttchambertemperature.heaterMode() != 'off' -->
+
+			<br/>
+
+			<div class="controls">
+				<label class="checkbox">
+					<input type="checkbox" data-bind="checked: settings.plugins.mqttchambertemperature.heaterOffOnPrintEnd"> Turn Heater Off When Print Ends (done, failed or cancelled)
+				</label>
+			</div>
 <!-- /ko -->
 	</div>
 </div>

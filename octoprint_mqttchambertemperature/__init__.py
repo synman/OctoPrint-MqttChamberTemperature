@@ -13,6 +13,7 @@ import logging.handlers
 
 import octoprint.plugin
 import json
+import re
 from jsonpath_ng import jsonpath, parse
 
 class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
@@ -24,7 +25,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
                               octoprint.plugin.RestartNeedingPlugin):
 
     def __init__(self): 
-        self.settingsVersion = 2
+        self.settingsVersion = 3
 
         self.mqtt_publish = None
         self.mqtt_subscribe = None
@@ -43,7 +44,12 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
 
         self.convertFromFahrenheit = False
 
-        self.controlHeater = False
+        self.heaterMode = "off"
+        self.mqttTargetTopic = ""
+        self.targetWholeNumbers = True
+        self.targetFahrenheit = False
+        self.targetReadTopic = ""
+        self.targetReadField = ""
         self.heaterHysteresis = 0.0
         self.oneShotHeating = False
         self.heaterOffOnPrintEnd = False
@@ -73,7 +79,12 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             mqttStateTopic = "",
             mqttRequestedStateTopic = "",
             convertFromFahrenheit = False,
-            controlHeater = False,
+            heaterMode = "off",
+            mqttTargetTopic = "",
+            targetWholeNumbers = True,
+            targetFahrenheit = False,
+            targetReadTopic = "",
+            targetReadField = "",
             heaterHysteresis = 1.0,
             oneShotHeating = False,
             heaterOffOnPrintEnd = False,
@@ -91,7 +102,16 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         self.mqttRequestedStateTopic = self._settings.get(["mqttRequestedStateTopic"])
         self.convertFromFahrenheit = self._settings.get_boolean(["convertFromFahrenheit"])
 
-        self.controlHeater =  self._settings.get_boolean(["controlHeater"])
+        mode = self._settings.get(["heaterMode"])
+        if mode not in ("off", "switch", "thermostat"):
+            self._logger.warning("unknown heaterMode [{}], treating as off".format(mode))
+            mode = "off"
+        self.heaterMode = mode
+        self.mqttTargetTopic = self._settings.get(["mqttTargetTopic"])
+        self.targetWholeNumbers = self._settings.get_boolean(["targetWholeNumbers"])
+        self.targetFahrenheit = self._settings.get_boolean(["targetFahrenheit"])
+        self.targetReadTopic = self._settings.get(["targetReadTopic"])
+        self.targetReadField = self._settings.get(["targetReadField"])
         self.heaterHysteresis = self._settings.get_float(["heaterHysteresis"])
         self.oneShotHeating = self._settings.get_boolean(["oneShotHeating"])
         self.heaterOffOnPrintEnd = self._settings.get_boolean(["heaterOffOnPrintEnd"])
@@ -116,8 +136,10 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
 
         self._readers = {}
         self._add_reader(self.mqttTempTopic, self._on_temp_message)
-        if self.controlHeater:
+        if self.heaterMode == "switch":
             self._add_reader(self.mqttStateTopic, self._on_state_message)
+        if self.heaterMode == "thermostat":
+            self._add_reader(self.targetReadTopic, self._on_target_message)
         if self.mqtt_subscribe is not None:
             for topic in self._readers:
                 self._subscribe(topic)
@@ -142,12 +164,20 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
 
     def on_settings_migrate(self, target, current):
         self._logger.debug("__init__: on_settings_migrate target=[{}] current=[{}]".format(target, current))
-        if current == None or current != target:
-            mqttTempTopic = self._settings.get(["mqttTopic"])
-            self._settings.remove(["mqttTopic"])
-            self._settings.set(["mqttTempTopic"], mqttTempTopic)
-            self._settings.save()
-            self._logger.info("Migrated to settings v%d from v%d", target, 1 if current == None else current)
+        if current is None or current < 2:
+            mqttTopic = self._settings.get(["mqttTopic"])
+            if mqttTopic is not None:
+                self._settings.set(["mqttTempTopic"], mqttTopic)
+                self._settings.remove(["mqttTopic"])
+
+        if current is None or current < 3:
+            controlHeater = self._settings.get(["controlHeater"])
+            enabled = controlHeater is True or controlHeater in ("true", "True")
+            self._settings.set(["heaterMode"], "switch" if enabled else "off")
+            self._settings.remove(["controlHeater"])
+
+        self._settings.save()
+        self._logger.info("Migrated to settings v%d from v%d", target, 1 if current is None else current)
 
 
     def on_settings_save(self, data):
@@ -191,12 +221,10 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
     def on_event(self, event, payload):
         # pause is deliberately excluded -- a paused print resumes and expects a warm chamber
         if event in (Events.PRINT_DONE, Events.PRINT_FAILED, Events.PRINT_CANCELLED):
-            if self.controlHeater and self.heaterOffOnPrintEnd and self.last_chamber_temp_target > 0.0:
+            if self.heaterMode != "off" and self.heaterOffOnPrintEnd and self.last_chamber_temp_target > 0.0:
                 self._logger.info("print ended [{}], turning chamber heater off".format(event))
-                # a cancel fires both PrintCancelled and PrintFailed -- zeroing now keeps the second from repeating this
-                self.last_chamber_temp_target = 0.0
-                # routed through hook_gcode_sending so the UI target updates and the off state is published
-                self._printer.commands("M141 S0")
+                # a cancel fires both PrintCancelled and PrintFailed -- _apply_target(0.0) zeroes the target so the second publishes nothing
+                self._apply_target(0.0)
 
 
     # ~ SimpleApiPlugin
@@ -256,7 +284,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
 
         self.last_chamber_temp = round(temperature, 2)
 
-        if self.controlHeater:
+        if self.heaterMode == "switch":
             if self.last_chamber_temp > self.last_chamber_temp_target and self.last_chamber_state == self.stateOnValue:
                 if self.oneShotHeating:
                     self._printer.commands("M141 S0")
@@ -270,6 +298,48 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         self.last_chamber_state = message.decode("utf-8") if isinstance(message, bytes) else message
         self._logger.debug("last chamber state = [" + self.last_chamber_state + "]")
 
+    def _on_target_message(self, message):
+        target = self._read_value(message, self.targetReadField)
+        if self.targetFahrenheit and target != 0:
+            target = (target - 32.0) / 1.8
+        self.last_chamber_temp_target = round(target, 1)
+
+    def _read_value(self, message, field):
+        text = message.decode("utf-8") if isinstance(message, bytes) else message
+        if not field:
+            return float(text)
+        matches = parse(field).find(json.loads(text))
+        if len(matches) == 0:
+            raise ValueError("the jsonpath {expr} does not match in {msg}".format(expr=field, msg=text))
+        return float(matches[0].value)
+
+    def _parse_s(self, cmd):
+        match = re.search(r"(?<![A-Za-z])S\s*(-?\d+(?:\.\d+)?)", cmd.split(";")[0])
+        return float(match.group(1)) if match else None
+
+    def _format_target(self, target):
+        if target == 0.0:
+            return "0"
+        value = target * 1.8 + 32 if self.targetFahrenheit else target
+        if self.targetWholeNumbers:
+            return str(int(round(value)))
+        return "%g" % round(value, 1)
+
+    def _apply_target(self, target):
+        if target < 0:
+            target = 0.0
+        self.last_chamber_temp_target = target
+        if self.heaterMode == "switch":
+            if target == 0.0:
+                self.mqtt_publish(self.mqttRequestedStateTopic, self.stateOffValue)
+            else:
+                self.mqtt_publish(self.mqttRequestedStateTopic, self.stateOnValue)
+        elif self.heaterMode == "thermostat":
+            if not self.mqttTargetTopic:
+                self._logger.warning("thermostat mode is on but no target topic is set, nothing published")
+                return
+            self.mqtt_publish(self.mqttTargetTopic, self._format_target(target))
+
 
     def on_temperatures_received(self, comm, parsed_temps):
         # self._logger.debug("on_temperatures_received: {}".format(parsed_temps))
@@ -282,13 +352,12 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
 
 
     def hook_gcode_sending(self, comm_instance, phase, cmd, cmd_type, gcode, *args, **kwargs):
-        if self.controlHeater and gcode == "M141":
+        if gcode == "M141" and self.heaterMode != "off":
             self._logger.debug("__init__: hook_gcode_sending phase=[{}] cmd=[{}] cmd_type=[{}] gcode=[{}]".format(phase, cmd, cmd_type, gcode))
-            self.last_chamber_temp_target = float(cmd.replace("M141 S", ""))
-            if self.last_chamber_temp_target == 0.0:
-                self.mqtt_publish(self.mqttRequestedStateTopic, self.stateOffValue)
-            else:
-                self.mqtt_publish(self.mqttRequestedStateTopic, self.stateOnValue)
+            value = self._parse_s(cmd)
+            if value is None:
+                return None
+            self._apply_target(value)
             return (None, )
 
 
