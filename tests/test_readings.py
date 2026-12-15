@@ -282,8 +282,9 @@ def test_readers_map_is_not_replaced_until_it_is_complete():
     real_get_int = settings.get_int
 
     def probing_get_int(path, *args, **kwargs):
-        # runs inside _load_readings, after the temperature reader is built and before the readings are
-        seen.append(rig.plugin._readers is old)
+        # readingMaxAge is read inside _load_readings, after the temperature reader is built and before the readings are
+        if path == ["readingMaxAge"]:
+            seen.append(rig.plugin._readers is old)
         return real_get_int(path, *args, **kwargs)
 
     settings.get_int = probing_get_int
