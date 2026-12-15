@@ -203,7 +203,7 @@ def test_migrate_v2_controlheater_true_becomes_switch(caplog):
     assert "Migrated to settings v3 from v2" in caplog.text
 
 
-@pytest.mark.parametrize("stored", [True, "true", "True"])
+@pytest.mark.parametrize("stored", [True, "true", "True", "TRUE", "yes", "y", "1", 1])
 def test_migrate_truthy_controlheater_means_switch(stored):
     rig = make_plugin({"controlHeater": stored})
     rig.plugin.on_settings_migrate(3, 2)

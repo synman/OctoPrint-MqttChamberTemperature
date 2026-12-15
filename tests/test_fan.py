@@ -3,7 +3,9 @@ import threading
 
 from octoprint.events import Events
 
-from conftest import deliver, make_plugin
+import octoprint_mqttchambertemperature as m
+
+from conftest import deliver, make_plugin, save_settings
 
 TEMP = "t/temp"
 SET = "f/set"
@@ -366,76 +368,165 @@ def test_blank_heater_hysteresis_loads_as_one_degree():
     assert rig.mqtt.published == [(HEAT_SET, "on")]
 
 
+def _is_retry(timer):
+    return timer.seconds == m.RETRY_SECONDS
+
+
+def _live(timers, retry):
+    return [t for t in timers if t.started and not t.cancelled and not t.fired and _is_retry(t) == retry]
+
+
 def run_fuzz_seed(seed):
-    # the model keeps its own live timer and the topic and payload each run-on stored; it never reads the plugin's state
+    # the model keeps its own timers, the topic and payload each run-on stored, the heater command, what is kept for delivery
+    # and the newest command per topic; it never reads the plugin's state
     rng = random.Random(seed)
-    rig, timers = timed_rig(fanRunOnMinutes=10)
+    rig, timers = timed_rig(fanRunOnMinutes=10, heaterMode="thermostat", mqttTargetTopic=HEAT_SET, heaterOffOnPrintEnd=True)
     plugin = rig.plugin
+    mqtt = rig.mqtt
     enabled = True
     topic = SET
     style = "percent"
     model_timer = None
     model_off = None
+    heat_cmd = 0.0
+    stopped = False
+    broker_up = True
+    undelivered = {}
+    newest = {}
+    expected = []
     publishing_steps = 0
-    kinds = ("done", "failed", "cancelled", "start", "cmd", "fire_current", "fire_old", "settings", "shutdown")
+    kinds = ("done", "failed", "cancelled", "failed_cancelled", "start", "cmd", "fire_current", "fire_old",
+             "settings", "heat", "broker_down", "broker_up", "fire_retry")
     events = dict(done=Events.PRINT_DONE, failed=Events.PRINT_FAILED, cancelled=Events.PRINT_CANCELLED)
 
-    def off_publish():
-        return (model_off[0], model_off[1])
+    def model_send(t, p):
+        if stopped:
+            return
+        newest[t] = p
+        if broker_up:
+            expected.append((t, p))
+            undelivered.pop(t, None)
+        else:
+            undelivered[t] = p
 
     for step in range(FUZZ_STEPS):
-        kind = rng.choice(kinds)
-        before = len(rig.mqtt.published)
+        kind = "shutdown" if rng.random() < 0.02 else rng.choice(kinds)
+        before = len(mqtt.published)
         made = len(timers)
-        expected = []
+        del expected[:]
+        start_run_on = False
 
-        if kind in events:
-            if enabled and model_timer is None:
-                expected = [(topic, "100" if style == "percent" else "on")]
-                model_off = (topic, "0" if style == "percent" else "off")
-            plugin.on_event(events[kind], {})
-            if len(timers) > made:
-                model_timer = timers[-1]
+        if kind in events or kind == "failed_cancelled":
+            # PrintFailed with reason cancelled is ignored whole: nothing to model
+            if kind != "failed_cancelled" and not stopped:
+                if heat_cmd > 0:
+                    model_send(HEAT_SET, "0")
+                    heat_cmd = 0.0
+                if enabled:
+                    if model_timer is not None and model_off[0] != topic:
+                        model_send(*model_off)
+                        model_timer = None
+                    if model_timer is None:
+                        model_send(topic, "100" if style == "percent" else "on")
+                        model_off = (topic, "0" if style == "percent" else "off")
+                        start_run_on = True
+            if kind == "failed_cancelled":
+                plugin.on_event(Events.PRINT_FAILED, {"reason": "cancelled"})
+            else:
+                plugin.on_event(events[kind], {})
         elif kind == "start":
             if model_timer is not None:
-                expected = [off_publish()]
-                model_timer.cancel()
+                model_send(*model_off)
                 model_timer = None
             plugin.on_event(Events.PRINT_STARTED, {})
         elif kind == "cmd":
             send(rig, "M106 P1 S128", "M106")
             if enabled:
+                if model_timer is not None and model_off[0] != topic:
+                    model_send(*model_off)
                 model_timer = None
-                expected = [(topic, "50" if style == "percent" else "on")]
+                model_send(topic, "50" if style == "percent" else "on")
         elif kind == "fire_current":
             if model_timer is not None:
                 model_timer.fire()
-                expected = [off_publish()]
+                model_send(*model_off)
                 model_timer = None
         elif kind == "fire_old":
-            old = [t for t in timers if t is not model_timer]
+            old = [t for t in timers if t is not model_timer and not _is_retry(t)]
             if old:
                 rng.choice(old).fire()
         elif kind == "settings":
-            enabled = not enabled
-            topic = rng.choice([SET, "f/other"])
-            style = rng.choice(["percent", "onoff"])
-            plugin._settings.data.update(fanEnabled=enabled, fanSetTopic=topic, fanPayload=style)
-            plugin.on_after_startup()
+            new_enabled = not enabled
+            new_topic = rng.choice([SET, "f/other"])
+            new_style = rng.choice(["percent", "onoff"])
+            # a save that moves the fan topic or disables the fan turns a kept command for the old topic into its off
+            changed = new_topic != topic or (enabled and not new_enabled)
+            if changed and topic in undelivered:
+                off_old = "0" if style == "percent" else "off"
+                undelivered[topic] = off_old
+                newest[topic] = off_old
+            enabled, topic, style = new_enabled, new_topic, new_style
+            save_settings(plugin, dict(fanEnabled=enabled, fanSetTopic=topic, fanPayload=style))
+        elif kind == "heat":
+            value = rng.choice([0, 40, 55])
+            accepted = plugin.helper_set_target(value)
+            if accepted:
+                model_send(HEAT_SET, "0" if value == 0 else str(value))
+                heat_cmd = float(value)
+        elif kind == "broker_down":
+            mqtt.connected = False
+            broker_up = False
+        elif kind == "broker_up":
+            mqtt.connected = True
+            broker_up = True
+        elif kind == "fire_retry":
+            retries = _live(timers, retry=True)
+            if retries:
+                retries[0].fire()
+                for t, p in list(undelivered.items()):
+                    model_send(t, p)
         else:
             plugin.on_shutdown()
+            stopped = True
             model_timer = None
+            undelivered.clear()
 
-        new = [(t, p) for t, p in rig.mqtt.published[before:]]
+        if start_run_on:
+            fresh = [t for t in timers[made:] if not _is_retry(t)]
+            assert len(fresh) == 1, "a run-on start must create exactly one timer ({})".format(seed)
+            model_timer = fresh[0]
+
+        new = [(t, p) for t, p in mqtt.published[before:]]
         context = "seed {} step {} kind {}".format(seed, step, kind)
         assert new == expected, "publishes {} expected {} ({})".format(new, expected, context)
         assert plugin._run_on_timer is model_timer, "plugin holds a different timer than the model ({})".format(context)
+        assert plugin._undelivered == undelivered, "kept {} expected {} ({})".format(plugin._undelivered, undelivered, context)
 
-        live = [t for t in timers if t.started and not t.cancelled and not t.fired]
-        assert len(live) <= 1, "I1 two live timers ({})".format(context)
+        assert len(_live(timers, retry=False)) <= 1, "I1 two live run-on timers ({})".format(context)
+        assert len(_live(timers, retry=True)) <= 1, "I2 two live retry timers ({})".format(context)
+        if undelivered:
+            assert len(_live(timers, retry=True)) == 1, "I3 kept commands with no retry timer ({})".format(context)
         if new:
             publishing_steps += 1
+
+    # the end: broker up, then one retry delivers what was kept, and the last delivered payload per topic is the newest command
+    if not stopped:
+        mqtt.connected = True
+        broker_up = True
+        for _ in range(3):
+            if not undelivered:
+                break
+            _live(timers, retry=True)[0].fire()
+            for t, p in list(undelivered.items()):
+                model_send(t, p)
+        assert not undelivered, "commands still kept after broker up and one retry ({})".format(seed)
+        last = {}
+        for t, p in mqtt.published:
+            last[t] = p
+        for t, p in newest.items():
+            assert last.get(t) == p, "topic {} last delivered {} expected newest {} (seed {})".format(t, last.get(t), p, seed)
     return publishing_steps
+
 
 def test_fuzz_invariants_hold_for_every_seed():
     failing = []

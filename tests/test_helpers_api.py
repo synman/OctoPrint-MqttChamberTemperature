@@ -153,9 +153,9 @@ def test_helper_state_with_no_messages():
     state = rig.plugin.helper_state()
     assert state == {
         "chamber": {"actual": None, "target": 0.0, "age": None},
-        "heater": {"mode": "off", "state": None},
+        "heater": {"mode": "off", "state": None, "commanded": None, "undelivered": False},
         "readings": {"humidity": {"label": "Humidity", "value": None, "age": None, "fresh": False}},
-        "fan": {"enabled": False, "percent": None, "commanded": None, "age": None},
+        "fan": {"enabled": False, "percent": None, "commanded": None, "age": None, "undelivered": False},
     }
 
 
@@ -176,15 +176,15 @@ def test_helper_state_after_messages_and_is_json_safe():
         assert json.loads(json.dumps(state)) == state
 
     assert state["chamber"] == {"actual": 42.5, "target": 45.0, "age": 12.4}
-    assert state["heater"] == {"mode": "switch", "state": "on"}
+    assert state["heater"] == {"mode": "switch", "state": "on", "commanded": 45.0, "undelivered": False}
     assert state["readings"] == {"humidity": {"label": "Humidity", "value": 45.5, "age": 12.4, "fresh": True}}
-    assert state["fan"] == {"enabled": True, "percent": 40.0, "commanded": None, "age": 12.4}
+    assert state["fan"] == {"enabled": True, "percent": 40.0, "commanded": None, "age": 12.4, "undelivered": False}
 
 
 def test_helper_state_heater_state_is_none_outside_switch_mode():
     rig = make_plugin(THERM)
     rig.plugin.last_chamber_state = "on"
-    assert rig.plugin.helper_state()["heater"] == {"mode": "thermostat", "state": None}
+    assert rig.plugin.helper_state()["heater"] == {"mode": "thermostat", "state": None, "commanded": 0.0, "undelivered": False}
 
 
 def test_helper_state_reports_commanded_fan_percent():
@@ -208,7 +208,7 @@ def test_helper_state_freshness_boundary_at_reading_max_age():
     with mock.patch.object(rig.plugin, "_now", return_value=1300.5):
         state = rig.plugin.helper_state()
     assert state["readings"]["humidity"] == {"label": "H", "value": 45.5, "age": 300.5, "fresh": False}
-    assert state["fan"] == {"enabled": True, "percent": None, "commanded": None, "age": 300.5}
+    assert state["fan"] == {"enabled": True, "percent": None, "commanded": None, "age": 300.5, "undelivered": False}
 
 
 # 6. __plugin_load__ registers exactly the three helpers, bound to the implementation

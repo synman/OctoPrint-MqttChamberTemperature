@@ -87,7 +87,7 @@ Versions before 0.1.0 had a **Control Temperature** checkbox. An upgrade turns a
 | Fan ON / OFF Value | `fanOnValue`, `fanOffValue` | `on`, `off` | Payloads for the on/off style. Also recognized on the state topic in both styles. |
 | State Topic | `fanStateTopic` | empty | Optional. Topic the fan reports on. Needed to see the fan in the temperature data. |
 | State JSONPATH | `fanStateField` | empty | Optional. Where the state is in a JSON payload. |
-| Run-on minutes after print end | `fanRunOnMinutes` | `0` | How long the fan runs after a print ends. `0` turns run-on off. |
+| Run-on minutes after print end | `fanRunOnMinutes` | `0` | How long the fan runs after a print ends. `0` turns run-on off. Blank or not a number counts as `0`; more than 1440 (24 hours) counts as 1440. |
 | Run-on percent | `fanRunOnPercent` | `100` | Fan speed during the run-on. |
 
 ### Extra Readings
@@ -97,7 +97,9 @@ Versions before 0.1.0 had a **Control Temperature** checkbox. An upgrade turns a
 | The table | `readings` | empty | One row per reading: Key, Label, Topic, JSONPath and Fahrenheit. |
 | Drop a reading after N seconds without a message | `readingMaxAge` | `300` | Older readings are left out, so a dead sensor shows a gap. Applies to the fan state too. |
 
-A key starts with a letter and holds only letters, digits and `_`. `T`, `T0` and so on, `B`, `C` and `exhaust` are reserved, in any case. A row with a bad key, a repeated key or no topic is skipped, and the plugin log says why.
+A key starts with a letter and holds only letters, digits and `_`. `T`, `T0` and so on, `B`, `C`, `exhaust`, `tool`, `tool` followed by digits, `bed`, `chamber` and `time` are reserved, in any case. A row with a bad key, a repeated key or no topic is skipped, and the plugin log says why.
+
+A reading that is left out, removed, or whose topic, JSONPath or Fahrenheit flag you change drops its old value at once. OctoPrint then stops showing it: the plugin removes a reading or the fan from the temperature data once it is left out, so it does not repeat its last value.
 
 ## MQTT topic contract
 
@@ -112,7 +114,7 @@ A key starts with a letter and holds only letters, digits and `_`. `T`, `T0` and
 | Fan State Topic | broker → plugin | A percentage, the ON or OFF value, or JSON `true` or `false`. |
 | A reading's topic | broker → plugin | A number, or JSON with a JSONPath. Several readings can share one topic. |
 
-The plugin publishes nothing at startup, at shutdown or when you save settings, and never sets the retain flag. A payload that is not a usable number, such as `nan` from a failed sensor, is logged and the last good value stays.
+The plugin publishes nothing at startup, at shutdown or when you save settings, and never sets the retain flag. A command the broker did not take (the MQTT plugin is down, or the publish fails) is kept and retried every 5 seconds. Only the newest command for each topic is kept, so an older value is never sent after a newer one. A kept command is sent only while your settings still mean it. If you change the heater mode or the heater topic, a kept heater command for the old topic is replaced by that topic's off value, and the heater target goes to 0. If you move the fan topic or turn the fan off, a kept fan command for the old topic is replaced by its off value. Saving publishes nothing itself, and a save that changes neither keeps everything. Shutdown drops whatever is still kept. A payload that is not a usable number, such as `nan` from a failed sensor, is logged and the last good value stays.
 
 ## How heater control behaves
 
@@ -125,12 +127,13 @@ The plugin publishes nothing at startup, at shutdown or when you save settings, 
 ### Thermostat
 
 - `M141 S55` publishes `55` to the Target Topic, and `M141 S0` publishes `0`. Temperature messages never make the plugin publish anything.
-- With a read-back topic set, OctoPrint shows the target the thermostat reports. If the thermostat caps 55 at 48, you see 48.
+- With a read-back topic set, OctoPrint shows only the target the thermostat reports. If the thermostat caps 55 at 48, you see 48. The plugin still remembers the target it asked for, and a print end turns the heater off when either one is above 0.
+- Without a read-back topic, OctoPrint shows the target you last set.
 - There is no maximum in the plugin. The thermostat owns its limits.
 
 ### When a print ends
 
-- With **Turn Heater Off When Print Ends** on, a finished, failed or cancelled print sets the target to 0 and publishes OFF, or `0` in thermostat mode. A **paused** print keeps the heater running, because it expects a warm chamber on resume. A cancel fires both "cancelled" and "failed" events, but it is published only once.
+- With **Turn Heater Off When Print Ends** on, a finished, failed or cancelled print sets the target to 0 and publishes OFF, or `0` in thermostat mode. A **paused** print keeps the heater running, because it expects a warm chamber on resume. A cancel fires both "cancelled" and "failed" events. OctoPrint sends the "failed" one late, and the plugin ignores it, so the cancel acts once. A failure for any other reason still counts.
 
 ### No-code alternative for print end
 
@@ -144,8 +147,8 @@ OctoPrint's temperature profiles (Settings → Temperatures) already have a Cham
 
 - With index 3 chosen, `M106 P3 S255` publishes `100`, `M106 P3 S128` publishes `50` and `M107 P3` publishes `0`. A fan command with another `P`, or none, goes to the printer as usual.
 - The `exhaust` value in the temperature data is what the State Topic reports. The plugin never shows the speed it asked for as if it were real.
-- **Run-on:** when a print finishes, fails or is cancelled, the fan goes to the run-on percent, then off after the set minutes. Starting a new print ends the run-on and turns the fan off. Sending your own fan command, by G-code or from another plugin, cancels the run-on and your command stands.
-- If OctoPrint shuts down or restarts during a run-on, the off is not sent and the fan keeps running until something turns it off.
+- **Run-on:** when a print finishes, fails or is cancelled, the fan goes to the run-on percent, then off after the set minutes. Starting a new print ends the run-on and turns the fan off. Sending your own fan command, by G-code or from another plugin, cancels the run-on and your command stands. If the fan topic changed since the run-on started, the run-on's off goes to its own topic first.
+- If OctoPrint shuts down or restarts during a run-on, the off is not sent and the fan keeps running until something turns it off. After shutdown the plugin sends nothing, drops the commands it was keeping for delivery, and refuses helper calls.
 - The plugin does not stop the fan and the heater from running together.
 
 ## Seeing humidity and other readings

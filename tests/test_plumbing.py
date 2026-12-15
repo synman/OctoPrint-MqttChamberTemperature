@@ -77,8 +77,10 @@ def test_one_shot_sends_gcode_instead_of_publishing():
 
     base = len(rig.mqtt.published)
     deliver(rig.plugin, TEMP, b"41")
-    assert rig.printer.sent == ["M141 S0"]
-    assert rig.mqtt.published[base:] == []
+    # the one-shot shutoff is done directly by the plugin, never by sending G-code to the printer
+    assert rig.printer.sent == []
+    assert rig.mqtt.published[base:] == [(SET, "off")]
+    assert rig.plugin.last_chamber_temp_target == 0.0
 
 
 def test_startup_and_settings_save_publish_nothing():

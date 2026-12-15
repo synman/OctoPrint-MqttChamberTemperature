@@ -22,10 +22,16 @@ import time
 from jsonpath_ng import jsonpath, parse
 
 READING_KEY_RE = r"[A-Za-z][A-Za-z0-9_]*"
-RESERVED_KEY_RE = r"(T\d*|B|C)"
+RESERVED_KEY_RE = r"(T\d*|B|C|tool\d*|bed|chamber|time)"
+S_NUMBER_RE = r"-?(?:\d+\.?\d*|\.\d+)"
+RETRY_SECONDS = 5
+MAX_RUN_ON_MINUTES = 1440
 
 def _finite_float(value):
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as e:
+        raise ValueError("number too large: {!r}".format(value)) from e
     if not math.isfinite(number):
         raise ValueError("not a finite number: {!r}".format(value))
     return number
@@ -108,6 +114,20 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         self.fanRunOnMinutes = 0
         self.fanRunOnPercent = 100
 
+        # every outgoing message goes through _publish under _out_lock, the innermost lock
+        self._out_lock = threading.RLock()
+        # commands kept for delivery: topic -> newest payload not yet sent
+        self._undelivered = {}
+        self._retry_timer = None
+        self._stopped = False
+
+        # heater: _commanded_target is what the plugin asked for; last_chamber_temp_target is what OctoPrint shows
+        self._heater_lock = threading.Lock()
+        self._commanded_target = 0.0
+
+        # keys this plugin added to the temperature map on the last line
+        self._injected = set()
+
     # _settings is not injected until after __init__, so the log file is set up here
     def initialize(self):
         self._logger.propagate = False
@@ -176,6 +196,10 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         self.heaterHysteresis = 1.0 if hysteresis is None else hysteresis
         self.oneShotHeating = self._settings.get_boolean(["oneShotHeating"])
         self.heaterOffOnPrintEnd = self._settings.get_boolean(["heaterOffOnPrintEnd"])
+        with self._heater_lock:
+            # without a working read-back, what OctoPrint shows is what the plugin commanded
+            if not self._readback_working():
+                self.last_chamber_temp_target = self._commanded_target
 
         self.stateOnValue = self._settings.get(["stateOnValue"])
         self.stateOffValue = self._settings.get(["stateOffValue"])
@@ -244,8 +268,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
                 self._settings.remove(["mqttTopic"])
 
         if current is None or current < 3:
-            controlHeater = self._settings.get(["controlHeater"])
-            enabled = controlHeater is True or controlHeater in ("true", "True")
+            enabled = self._settings.get_boolean(["controlHeater"])
             self._settings.set(["heaterMode"], "switch" if enabled else "off")
             self._settings.remove(["controlHeater"])
 
@@ -256,6 +279,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
     def on_settings_save(self, data):
         self._logger.debug("__init__: on_settings_save data=[{}]".format(data))
         self._logger.debug("saving settings")
+        before = self._kept_snapshot()
         octoprint.plugin.SettingsPlugin.on_settings_save(self, data)
 
         # release our subscription and reload our config
@@ -264,6 +288,34 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             self._logger.debug("unsubscribed from all topics")
 
         self.on_after_startup()
+        self._reconcile_kept(before)
+
+    # what a kept command must still mean after a save: the heater and fan topics, and the off each would need
+    def _kept_snapshot(self):
+        return dict(heater_mode=self.heaterMode, heater_topic=self._heater_topic(), heater_off=self._heater_off_payload(),
+                    fan_active=self._fan_active(), fan_topic=self.fanSetTopic, fan_off=self._fan_payload(0))
+
+    # a save publishes nothing: a kept command for a topic the settings no longer mean becomes that topic's off
+    def _reconcile_kept(self, before):
+        with self._heater_lock:
+            if (before["heater_mode"], before["heater_topic"]) != (self.heaterMode, self._heater_topic()):
+                if self._replace_kept(before["heater_topic"], before["heater_off"]):
+                    self._commanded_target = 0.0
+                    if not self._readback_working():
+                        self.last_chamber_temp_target = 0.0
+        with self._fan_lock:
+            if before["fan_topic"] != self.fanSetTopic or (before["fan_active"] and not self._fan_active()):
+                self._replace_kept(before["fan_topic"], before["fan_off"])
+
+    # True when a kept command for the topic was replaced; the caller holds the heater or fan lock
+    def _replace_kept(self, topic, off):
+        if not topic or off is None:
+            return False
+        with self._out_lock:
+            if topic not in self._undelivered:
+                return False
+            self._undelivered[topic] = off
+            return True
 
 
     # #~~ AssetPlugin mixin
@@ -292,20 +344,38 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
 
     # #-- EventHandlerPlugin mix-in
     def on_event(self, event, payload):
+        # after shutdown no print-end starts a run-on or sends anything
+        if self._stopped:
+            return
+        # OctoPrint fires PrintFailed with reason "cancelled" late, after PrintCancelled has already ended the print: ignored whole
+        if event == Events.PRINT_FAILED and isinstance(payload, dict) and payload.get("reason") == "cancelled":
+            return
         # pause is deliberately excluded -- a paused print resumes and expects a warm chamber
         if event in (Events.PRINT_DONE, Events.PRINT_FAILED, Events.PRINT_CANCELLED):
-            if self.heaterMode != "off" and self.heaterOffOnPrintEnd and self.last_chamber_temp_target > 0.0:
-                self._logger.info("print ended [{}], turning chamber heater off".format(event))
-                # a cancel fires both PrintCancelled and PrintFailed -- _apply_target(0.0) zeroes the target so the second publishes nothing
-                self._apply_target(0.0)
+            self._print_end_heater(event)
             self._on_print_end_fan()
         elif event == Events.PRINT_STARTED:
             self._end_run_on()
+
+    def _print_end_heater(self, event):
+        with self._heater_lock:
+            if self.heaterMode == "off" or not self.heaterOffOnPrintEnd:
+                return
+            if self.last_chamber_temp_target <= 0.0 and self._commanded_target <= 0.0:
+                return
+            self._logger.info("print ended [{}], turning chamber heater off".format(event))
+            self._apply_target_locked(0.0)
 
 
     # #~~ ShutdownPlugin mixin
     def on_shutdown(self):
         self._cancel_run_on()
+        with self._out_lock:
+            self._stopped = True
+            self._undelivered.clear()
+            if self._retry_timer is not None:
+                self._retry_timer.cancel()
+                self._retry_timer = None
 
 
     # ~ SimpleApiPlugin
@@ -338,6 +408,8 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
     def _refusal(self, command):
         if self.mqtt_publish is None:
             return "the MQTT plugin is not available"
+        if self._stopped:
+            return "the plugin is shutting down"
         if command == "set_target":
             if self.heaterMode == "off":
                 return "heater mode is off"
@@ -377,16 +449,25 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             if now - received <= max_age:
                 fan_percent = percent
 
+        with self._out_lock:
+            waiting = set(self._undelivered)
+        heater_topic = self._heater_topic()
+        fan_topic = self.fanSetTopic if self._fan_active() else ""
+
         return dict(
             chamber=dict(actual=None if chamber_ts is None else self.last_chamber_temp,
                          target=self.last_chamber_temp_target,
                          age=None if chamber_ts is None else round(now - chamber_ts, 1)),
             heater=dict(mode=heater_mode,
-                        state=self.last_chamber_state if heater_mode == "switch" else None),
+                        state=self.last_chamber_state if heater_mode == "switch" else None,
+                        commanded=None if heater_mode == "off" else self._commanded_target,
+                        undelivered=bool(heater_topic) and heater_topic in waiting),
             readings=readings,
             fan=dict(enabled=self._fan_active(), percent=fan_percent,
-                     commanded=self.last_fan_commanded, age=fan_age))
+                     commanded=self.last_fan_commanded, age=fan_age,
+                     undelivered=bool(fan_topic) and fan_topic in waiting))
 
+    # True when the command was accepted: sent, or kept for delivery when the broker comes back
     def helper_set_target(self, target):
         value = _helper_number(target)
         if self._refusal("set_target") is not None:
@@ -455,15 +536,16 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         self.last_chamber_temp = round(temperature, 2)
         self._chamber_ts = self._now()
 
-        if self.heaterMode == "switch":
-            if self.last_chamber_temp > self.last_chamber_temp_target and self.last_chamber_state == self.stateOnValue:
-                if self.oneShotHeating:
-                    self._printer.commands("M141 S0")
+        with self._heater_lock:
+            if self.heaterMode == "switch":
+                if self.last_chamber_temp > self.last_chamber_temp_target and self.last_chamber_state == self.stateOnValue:
+                    if self.oneShotHeating:
+                        self._apply_target_locked(0.0)
+                    else:
+                        self._publish(self.mqttRequestedStateTopic, self.stateOffValue)
                 else:
-                    self.mqtt_publish(self.mqttRequestedStateTopic, self.stateOffValue)
-            else:
-                if not self.oneShotHeating and self.last_chamber_temp < self.last_chamber_temp_target - self.heaterHysteresis and self.last_chamber_state != self.stateOnValue:
-                    self.mqtt_publish(self.mqttRequestedStateTopic, self.stateOnValue)
+                    if not self.oneShotHeating and self.last_chamber_temp < self.last_chamber_temp_target - self.heaterHysteresis and self.last_chamber_state != self.stateOnValue:
+                        self._publish(self.mqttRequestedStateTopic, self.stateOnValue)
 
     def _on_state_message(self, message):
         self.last_chamber_state = message.decode("utf-8") if isinstance(message, bytes) else message
@@ -484,7 +566,8 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         target = self._read_value(message, self.targetReadField)
         if self.targetFahrenheit and target != 0:
             target = (target - 32.0) / 1.8
-        self.last_chamber_temp_target = round(target, 1)
+        with self._heater_lock:
+            self.last_chamber_temp_target = round(target, 1)
 
     # the raw value: the whole text when there is no field, else the value the jsonpath points at
     def _extract_value(self, message, field):
@@ -498,6 +581,23 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
 
     def _read_value(self, message, field):
         return _finite_float(self._extract_value(message, field))
+
+    def _readback_working(self):
+        return self.heaterMode == "thermostat" and bool(self.targetReadTopic)
+
+    def _heater_topic(self):
+        if self.heaterMode == "thermostat":
+            return self.mqttTargetTopic
+        if self.heaterMode == "switch":
+            return self.mqttRequestedStateTopic
+        return None
+
+    def _heater_off_payload(self):
+        if self.heaterMode == "thermostat":
+            return "0"
+        if self.heaterMode == "switch":
+            return self.stateOffValue
+        return None
 
     def _now(self):
         return time.monotonic()
@@ -536,6 +636,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         max_age = self._settings.get_int(["readingMaxAge"])
         max_age = max_age if max_age is not None and max_age >= 1 else 300
 
+        old_defs = self._reading_defs
         defs = {}
         for entry in entries:
             if not isinstance(entry, dict):
@@ -554,16 +655,29 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             defs[key] = reading
             self._add_reader(readers, topic, self._make_reading_handler(reading))
 
-        # a reading removed by a settings save drops its value; kept readings keep theirs
+        # a reading removed, or whose topic, JSONPath or Fahrenheit flag changed, drops its value; an unchanged one keeps it
+        def shape(reading):
+            return (reading["topic"], reading["field"], bool(reading["fahrenheit"]))
+
         for key in list(self._readings):
-            if key not in defs:
-                del self._readings[key]
+            if key not in defs or key not in old_defs or shape(old_defs[key]) != shape(defs[key]):
+                self._readings.pop(key, None)
         self.readingMaxAge = max_age
         self._reading_defs = defs
 
+    # the S value, or None when there is no readable number
     def _parse_s(self, cmd):
-        match = re.search(r"(?<![A-Za-z])S\s*(-?\d+(?:\.\d+)?)", cmd.split(";")[0])
-        return float(match.group(1)) if match else None
+        match = re.search(r"(?<![A-Za-z])S\s*(" + S_NUMBER_RE + ")", cmd.split(";")[0])
+        if match is None:
+            return None
+        try:
+            return _finite_float(match.group(1))
+        except ValueError:
+            return None
+
+    # an S word is present, readable or not
+    def _has_s(self, cmd):
+        return re.search(r"(?<![A-Za-z])S", cmd.split(";")[0]) is not None
 
     def _parse_p(self, cmd):
         match = re.search(r"(?<![A-Za-z])P\s*(\d+)", cmd.split(";")[0])
@@ -571,18 +685,32 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
 
     def _load_fan(self):
         index = self._settings.get_int(["fanIndex"])
-        self.fanIndex = 1 if index is None else index
-        self.fanEnabled = self._settings.get_boolean(["fanEnabled"])
-        self.fanSetTopic = self._settings.get(["fanSetTopic"])
-        self.fanPayload = "onoff" if self._settings.get(["fanPayload"]) == "onoff" else "percent"
-        self.fanOnValue = self._settings.get(["fanOnValue"])
-        self.fanOffValue = self._settings.get(["fanOffValue"])
-        self.fanStateTopic = self._settings.get(["fanStateTopic"])
-        self.fanStateField = self._settings.get(["fanStateField"])
+        enabled = self._settings.get_boolean(["fanEnabled"])
+        set_topic = self._settings.get(["fanSetTopic"])
+        payload = "onoff" if self._settings.get(["fanPayload"]) == "onoff" else "percent"
+        on_value = self._settings.get(["fanOnValue"])
+        off_value = self._settings.get(["fanOffValue"])
+        state_topic = self._settings.get(["fanStateTopic"])
+        state_field = self._settings.get(["fanStateField"])
         minutes = self._settings.get_float(["fanRunOnMinutes"])
-        self.fanRunOnMinutes = 0 if minutes is None or minutes < 0 else minutes
         percent = self._settings.get_int(["fanRunOnPercent"])
-        self.fanRunOnPercent = 100 if percent is None else percent
+
+        # blank or non-finite counts as 0; more than a day counts as a day
+        if minutes is None or not math.isfinite(minutes) or minutes < 0:
+            minutes = 0
+        minutes = min(minutes, MAX_RUN_ON_MINUTES)
+
+        with self._fan_lock:
+            self.fanIndex = 1 if index is None else index
+            self.fanEnabled = enabled
+            self.fanSetTopic = set_topic
+            self.fanPayload = payload
+            self.fanOnValue = on_value
+            self.fanOffValue = off_value
+            self.fanStateTopic = state_topic
+            self.fanStateField = state_field
+            self.fanRunOnMinutes = minutes
+            self.fanRunOnPercent = 100 if percent is None else percent
 
     def _fan_active(self):
         return self.fanEnabled and bool(self.fanSetTopic)
@@ -600,16 +728,21 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
     # the caller holds _fan_lock
     def _fan_publish(self, pct):
         pct = int(min(max(pct, 0), 100))
-        self.mqtt_publish(self.fanSetTopic, self._fan_payload(pct))
+        self._publish(self.fanSetTopic, self._fan_payload(pct))
         self.last_fan_commanded = pct
 
-    # the caller holds _fan_lock; the off goes to the topic and payload stored when the run-on started
-    def _finish_run_on_locked(self):
+    # the caller holds _fan_lock; ends the run-on by sending the off stored when it started, to the topic it stored
+    def _end_run_on_locked(self):
         topic, payload = self._run_on_off
-        self._run_on_timer = None
-        self._run_on_off = None
-        self.mqtt_publish(topic, payload)
+        self._cancel_run_on_locked()
+        self._publish(topic, payload)
         self.last_fan_commanded = 0
+
+    # the caller holds _fan_lock; a run-on whose off goes to another topic ends first
+    def _end_run_on_other_topic_locked(self, topic):
+        if self._run_on_timer is None or self._run_on_off[0] == topic:
+            return
+        self._end_run_on_locked()
 
     # the caller holds _fan_lock; publishes nothing
     def _cancel_run_on_locked(self):
@@ -628,29 +761,34 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         with self._fan_lock:
             if self._run_on_timer is None:
                 return
-            self._run_on_timer.cancel()
-            self._finish_run_on_locked()
+            self._end_run_on_locked()
 
     def _fan_command(self, pct):
         with self._fan_lock:
+            self._end_run_on_other_topic_locked(self.fanSetTopic)
             self._cancel_run_on_locked()
             self._fan_publish(pct)
 
     def _on_print_end_fan(self):
-        minutes = self.fanRunOnMinutes
-        if not self._fan_active() or minutes <= 0:
-            return
         with self._fan_lock:
+            if not self._fan_active() or self.fanRunOnMinutes <= 0:
+                return
+            self._end_run_on_other_topic_locked(self.fanSetTopic)
             if self._run_on_timer is not None:
                 return
 
             def expire():
                 self._run_on_expired(timer)
 
-            timer = self._make_timer(minutes * 60, expire)
+            timer = self._make_timer(self.fanRunOnMinutes * 60, expire)
             self._run_on_timer = timer
             self._run_on_off = (self.fanSetTopic, self._fan_payload(0))
-            timer.start()
+            try:
+                timer.start()
+            except Exception:
+                self._logger.exception("run-on timer did not start, nothing published")
+                self._cancel_run_on_locked()
+                return
             self._fan_publish(self.fanRunOnPercent)
 
     def _run_on_expired(self, timer):
@@ -658,7 +796,46 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             # a late callback from a cancelled timer must not end a newer run-on
             if self._run_on_timer is not timer:
                 return
-            self._finish_run_on_locked()
+            self._end_run_on_locked()
+
+    # ~ every outgoing message: the one caller of mqtt_publish; returns True when sent now, False when kept
+    def _publish(self, topic, payload):
+        with self._out_lock:
+            if self._stopped:
+                return False
+            if self.mqtt_publish is None:
+                self._logger.warning("MQTT plugin not available, not sent to [{}]".format(topic))
+                return False
+            try:
+                sent = self.mqtt_publish(topic, payload, retained=False) is not False
+            except Exception:
+                self._logger.exception("publish to [{}] raised".format(topic))
+                sent = False
+
+            if sent:
+                if topic in self._undelivered:
+                    del self._undelivered[topic]
+                    if not self._undelivered:
+                        self._logger.info("all undelivered commands delivered")
+                return True
+
+            if topic not in self._undelivered:
+                self._logger.warning("publish to [{}] not sent, kept for retry".format(topic))
+            self._undelivered[topic] = payload
+            if self._retry_timer is None:
+                self._retry_timer = self._make_timer(RETRY_SECONDS, self._retry)
+                self._retry_timer.start()
+            return False
+
+    # the retry timer: resends every kept command under _out_lock, newest payload per topic, and re-arms while any remain
+    def _retry(self):
+        with self._out_lock:
+            self._retry_timer = None
+            for topic, payload in list(self._undelivered.items()):
+                self._publish(topic, payload)
+            if self._undelivered and self._retry_timer is None:
+                self._retry_timer = self._make_timer(RETRY_SECONDS, self._retry)
+                self._retry_timer.start()
 
     def _format_target(self, target):
         if target == 0.0:
@@ -669,23 +846,28 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         return "%g" % round(value, 1)
 
     def _apply_target(self, target):
+        with self._heater_lock:
+            self._apply_target_locked(target)
+
+    # the caller holds _heater_lock
+    def _apply_target_locked(self, target):
         if target < 0:
             target = 0.0
-        self.last_chamber_temp_target = target
+        self._commanded_target = target
+        if not self._readback_working():
+            self.last_chamber_temp_target = target
         if self.heaterMode == "switch":
-            if target == 0.0:
-                self.mqtt_publish(self.mqttRequestedStateTopic, self.stateOffValue)
-            else:
-                self.mqtt_publish(self.mqttRequestedStateTopic, self.stateOnValue)
+            self._publish(self.mqttRequestedStateTopic, self.stateOffValue if target == 0.0 else self.stateOnValue)
         elif self.heaterMode == "thermostat":
             if not self.mqttTargetTopic:
                 self._logger.warning("thermostat mode is on but no target topic is set, nothing published")
                 return
-            self.mqtt_publish(self.mqttTargetTopic, self._format_target(target))
+            self._publish(self.mqttTargetTopic, self._format_target(target))
 
 
     def on_temperatures_received(self, comm, parsed_temps):
         # self._logger.debug("on_temperatures_received: {}".format(parsed_temps))
+        printer_keys = set(parsed_temps)
         chamber = dict()
         chamber["C"] = (self.last_chamber_temp, self.last_chamber_temp_target)
 
@@ -694,6 +876,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         # the for statement takes one snapshot of the published definitions; each value is read once, since a settings save may evict it at any time
         max_age = self.readingMaxAge
         now = self._now()
+        added = set()
         for key in self._reading_defs:
             entry = self._readings.get(key)
             if entry is None or key in parsed_temps:
@@ -701,13 +884,29 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             value, received = entry
             if now - received <= max_age:
                 parsed_temps[key] = (value, None)
+                added.add(key)
 
         # read the fan state once; a printer-supplied exhaust reading wins
         fan = self._fan_read
         if fan is not None and "exhaust" not in parsed_temps and now - fan[1] <= max_age:
             parsed_temps["exhaust"] = (fan[0], None)
+            added.add("exhaust")
+
+        # OctoPrint repeats a custom value forever, so a key no longer added is removed from the printer's record
+        for key in self._injected - added:
+            if key in printer_keys or self._drop_custom(comm, key):
+                self._injected.discard(key)
+        self._injected |= added
         # self._logger.debug("on_temperatures_received: {}".format(parsed_temps))
         return parsed_temps
+
+    # True when the key was removed; a record of the wrong shape is ignored
+    def _drop_custom(self, comm, key):
+        custom = getattr(getattr(comm, "last_temperature", None), "_custom", None)
+        if not isinstance(custom, dict):
+            return False
+        custom.pop(key, None)
+        return True
 
 
     def hook_gcode_sending(self, comm_instance, phase, cmd, cmd_type, gcode, *args, **kwargs):
@@ -720,6 +919,9 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             else:
                 # _fan_publish clamps the percent to 0..100, which is the 0..255 clamp of S
                 s = self._parse_s(cmd)
+                # an S word that is not a number is passed through to the printer, nothing published
+                if s is None and self._has_s(cmd):
+                    return None
                 s = 255.0 if s is None else s
                 percent = int(round(s / 255.0 * 100))
             self._fan_command(percent)

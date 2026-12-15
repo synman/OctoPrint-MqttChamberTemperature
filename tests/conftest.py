@@ -2,6 +2,9 @@ import logging
 import os
 import sys
 from collections import namedtuple
+from unittest import mock
+
+import octoprint.plugin
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
@@ -10,6 +13,9 @@ if REPO_ROOT not in sys.path:
 import octoprint_mqttchambertemperature as m  # noqa: E402
 
 _AUTO = object()
+
+# octoprint.settings.valid_boolean_trues
+VALID_BOOLEAN_TRUES = {"true", "yes", "y", "1"}
 
 Rig = namedtuple("Rig", "plugin mqtt printer pm")
 
@@ -31,8 +37,18 @@ class FakeSettings(object):
     def get(self, path, *args, **kwargs):
         return self.data.get(path[0])
 
+    # the same rules as OctoPrint's settings: None is False, numbers are true when non-zero, text is true from valid_boolean_trues
     def get_boolean(self, path, *args, **kwargs):
-        return bool(self.get(path))
+        value = self.get(path)
+        if value is None:
+            return False
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return value != 0
+        if isinstance(value, str):
+            return value.lower() in VALID_BOOLEAN_TRUES
+        return True
 
     def get_float(self, path, *args, **kwargs):
         return _parse_number(float, self.get(path))
@@ -56,9 +72,21 @@ class FakeMqtt(object):
         self.subscribed = []
         self.unsubscribed = []
         self.fail_topics = set(fail_topics or [])
+        # connected False: publish returns False and records nothing, as the MQTT plugin does while the broker is down
+        self.connected = True
+        # an optional exception to raise from publish
+        self.error = None
 
-    def publish(self, topic, payload, **kw):
+    # the real signature of octoprint_mqtt's mqtt_publish; the plugin must always pass retained=False
+    def publish(self, topic, payload, retained=None, qos=0, allow_queueing=False, raw_data=False):
+        if retained is not False:
+            raise AssertionError("publish must pass retained=False, got {!r}".format(retained))
+        if self.error is not None:
+            raise self.error
+        if not self.connected:
+            return False
         self.published.append((topic, payload))
+        return True
 
     def subscribe(self, topic, callback, **kw):
         if topic in self.fail_topics:
@@ -117,3 +145,11 @@ def make_plugin(settings=None, mqtt=_AUTO, printer=None):
 
 def deliver(plugin, topic, payload):
     plugin.on_mqtt_subscription(topic, payload)
+
+
+def save_settings(plugin, changes):
+    """Run the plugin's real on_settings_save; only OctoPrint's base persistence is replaced, by a merge into the fake settings."""
+    def merge(target, data):
+        target._settings.data.update(data)
+    with mock.patch("octoprint.plugin.SettingsPlugin.on_settings_save", side_effect=merge):
+        plugin.on_settings_save(changes)
