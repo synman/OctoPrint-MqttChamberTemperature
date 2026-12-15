@@ -5,7 +5,6 @@
 # Copyright [2024] [Shell M. Shrader] - WTFPL
 
 from __future__ import absolute_import
-from pydoc import Helper
 from octoprint.events import Events
 from octoprint.logging.handlers import CleaningTimedRotatingFileHandler
 
@@ -30,6 +29,9 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         self.mqtt_publish = None
         self.mqtt_subscribe = None
         self.mqtt_unsubscribe = None
+
+        # topic -> list of handler(message) callables
+        self._readers = {}
 
         self.last_chamber_temp = 0.0
         self.last_chamber_temp_target = 0.0
@@ -106,35 +108,19 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             if "mqtt_publish" in helpers and self.mqtt_publish is None:
                 self.mqtt_publish = helpers["mqtt_publish"]
                 self._logger.debug("mqtt_publish registered")
-            if "mqtt_subscribe" in helpers:
-                if self.mqtt_subscribe is None: self.mqtt_subscribe = helpers["mqtt_subscribe"]
-                if self.mqttTempTopic != "":
-                    try:
-                        self.mqtt_subscribe(self.mqttTempTopic, self.on_mqtt_subscription)
-                        self._logger.debug("subscribed to [" + self.mqttTempTopic + "]")
-                    except Exception as e:
-                        self._logger.warn("unable to subscribe to [" + self.mqttTempTopic + "]")
-                        self._plugin_manager.send_plugin_message(self._identifier, dict(type="simple_notify",
-                                                                                        title="MQTT Chamber Temperature",
-                                                                                        text="Unable to subscribe to [" + self.mqttTempTopic + "].",
-                                                                                        hide=True,
-                                                                                        delay=10000,
-                                                                                        notify_type="notice"))
-                if self.controlHeater and self.mqttStateTopic != "":
-                    try:
-                        self.mqtt_subscribe(self.mqttStateTopic, self.on_mqtt_subscription)
-                        self._logger.debug("subscribed to [" + self.mqttStateTopic + "]")
-                    except Exception as e:
-                        self._logger.warn("unable to subscribe to [" + self.mqttStateTopic + "]")
-                        self._plugin_manager.send_plugin_message(self._identifier, dict(type="simple_notify",
-                                                                                        title="MQTT Chamber Temperature",
-                                                                                        text="Unable to subscribe to [" + self.mqttStateTopic + "].",
-                                                                                        hide=True,
-                                                                                        delay=10000,
-                                                                                        notify_type="notice"))
+            if "mqtt_subscribe" in helpers and self.mqtt_subscribe is None:
+                self.mqtt_subscribe = helpers["mqtt_subscribe"]
             if "mqtt_unsubscribe" in helpers and self.mqtt_unsubscribe is None:
                 self.mqtt_unsubscribe = helpers["mqtt_unsubscribe"]
                 self._logger.debug("mqtt_unsubscribe registered")
+
+        self._readers = {}
+        self._add_reader(self.mqttTempTopic, self._on_temp_message)
+        if self.controlHeater:
+            self._add_reader(self.mqttStateTopic, self._on_state_message)
+        if self.mqtt_subscribe is not None:
+            for topic in self._readers:
+                self._subscribe(topic)
 
         if self.mqtt_publish is None or self.mqtt_subscribe is None or self.mqtt_unsubscribe is None:
             self._logger.warn("MQTT plugin does not appear to be installed")
@@ -170,7 +156,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         octoprint.plugin.SettingsPlugin.on_settings_save(self, data)
 
         # release our subscription and reload our config
-        if self.mqtt_unsubscribe and self.mqttTempTopic != "": 
+        if self.mqtt_unsubscribe is not None and self._readers:
             self.mqtt_unsubscribe(self.on_mqtt_subscription)
             self._logger.debug("unsubscribed from all topics")
 
@@ -221,45 +207,68 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
     def on_mqtt_subscription(self, topic, message, retained=None, qos=None, *args, **kwargs):
         self._logger.debug("Received message for {topic}: {message}".format(**locals()))
 
-        if topic == self.mqttTempTopic:
-            if self.parseJson:
-                if len(self.jsonPath) == 0:
-                    self._logger.error("It seems there is no jsonpath configured")
-                    return
+        for handler in self._readers.get(topic, []):
+            try:
+                handler(message)
+            except Exception:
+                self._logger.exception("handler failed for topic [{}]".format(topic))
 
-                jsonpath_expression = parse(self.jsonPath)
-
-                json_data = json.loads(message)                
-
-                match = jsonpath_expression.find(json_data)
-
-                if len(match) == 0:
-                    self._logger.error("The jsonpath {expr} does not match in {msg}".format(expr = self.jsonPath, msg = message))
-                    return
-
-                temperature = float(match[0].value)
-            else:
-                temperature = float(message)
-
-            if self.convertFromFahrenheit:
-                temperature = (temperature - 32.0) / 1.8
-
-            self.last_chamber_temp = round(temperature, 2)
-
-            if self.controlHeater:
-                if self.last_chamber_temp > self.last_chamber_temp_target and self.last_chamber_state == self.stateOnValue:
-                    if self.oneShotHeating: 
-                        self._printer.commands("M141 S0")
-                    else:
-                        self.mqtt_publish(self.mqttRequestedStateTopic, self.stateOffValue)
-                else:
-                    if not self.oneShotHeating and self.last_chamber_temp < self.last_chamber_temp_target - self.heaterHysteresis and self.last_chamber_state != self.stateOnValue:
-                        self.mqtt_publish(self.mqttRequestedStateTopic, self.stateOnValue)
+    def _add_reader(self, topic, handler):
+        if not topic:
             return
-        
-        if topic == self.mqttStateTopic:
-            self.last_chamber_state = message.decode("utf-8")
-            self._logger.debug("last chamber state = [" + self.last_chamber_state + "]")
+        self._readers.setdefault(topic, []).append(handler)
+
+    def _subscribe(self, topic):
+        try:
+            self.mqtt_subscribe(topic, self.on_mqtt_subscription)
+            self._logger.debug("subscribed to [" + topic + "]")
+        except Exception:
+            self._logger.warning("unable to subscribe to [" + topic + "]")
+            self._plugin_manager.send_plugin_message(self._identifier, dict(type="simple_notify",
+                                                                            title="MQTT Chamber Temperature",
+                                                                            text="Unable to subscribe to [" + topic + "].",
+                                                                            hide=True,
+                                                                            delay=10000,
+                                                                            notify_type="notice"))
+
+    def _on_temp_message(self, message):
+        if self.parseJson:
+            if len(self.jsonPath) == 0:
+                self._logger.error("It seems there is no jsonpath configured")
+                return
+
+            jsonpath_expression = parse(self.jsonPath)
+
+            json_data = json.loads(message)
+
+            match = jsonpath_expression.find(json_data)
+
+            if len(match) == 0:
+                self._logger.error("The jsonpath {expr} does not match in {msg}".format(expr = self.jsonPath, msg = message))
+                return
+
+            temperature = float(match[0].value)
+        else:
+            temperature = float(message)
+
+        if self.convertFromFahrenheit:
+            temperature = (temperature - 32.0) / 1.8
+
+        self.last_chamber_temp = round(temperature, 2)
+
+        if self.controlHeater:
+            if self.last_chamber_temp > self.last_chamber_temp_target and self.last_chamber_state == self.stateOnValue:
+                if self.oneShotHeating:
+                    self._printer.commands("M141 S0")
+                else:
+                    self.mqtt_publish(self.mqttRequestedStateTopic, self.stateOffValue)
+            else:
+                if not self.oneShotHeating and self.last_chamber_temp < self.last_chamber_temp_target - self.heaterHysteresis and self.last_chamber_state != self.stateOnValue:
+                    self.mqtt_publish(self.mqttRequestedStateTopic, self.stateOnValue)
+
+    def _on_state_message(self, message):
+        self.last_chamber_state = message.decode("utf-8") if isinstance(message, bytes) else message
+        self._logger.debug("last chamber state = [" + self.last_chamber_state + "]")
 
 
     def on_temperatures_received(self, comm, parsed_temps):
@@ -311,7 +320,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
     
 
 __plugin_name__ = 'MQTT Chamber Temperature'
-__plugin_pythoncompat__ = ">=2.7,<4"
+__plugin_pythoncompat__ = ">=3.7,<4"
 
 def __plugin_load__():
     global __plugin_implementation__

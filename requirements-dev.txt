@@ -1,0 +1,3 @@
+# Tests also need OctoPrint importable; run with: python -m pytest tests -q
+pytest
+jsonpath_ng
