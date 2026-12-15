@@ -1,10 +1,10 @@
 # SOP: Local Verification With a Virtual Printer
 
-Proves the plugin works end to end without real hardware: OctoPrint, its bundled virtual printer, the MQTT plugin and a local `mosquitto` broker. The repo has no automated tests, so run this before every release and after any change to `__init__.py` or the settings template.
+Proves the plugin works end to end without real hardware: OctoPrint, its bundled virtual printer, the MQTT plugin and a local `mosquitto` broker. The test suite (`python -m pytest tests -q`, see `requirements-dev.txt`) uses fakes, so run this too before every release and after any change to `__init__.py` or the settings template.
 
 ## Scope and limits
 
-- Covers temperature monitoring, `M141` heater control, pause behavior and the print-end shutoff.
+- Covers temperature monitoring, `M141` heater control in both modes, pause behavior, the print-end shutoff, extra readings and the exhaust fan.
 - Uses the bundled serial connector only. It does not prove behavior on real hardware or on OctoPrint 2.0 non-serial connectors.
 - Evidence from this SOP is mechanism-level. A release that changes heater behavior should also get one real-hardware print.
 
@@ -44,13 +44,14 @@ plugins:
   mqtt:
     broker: {url: 127.0.0.1, port: 18883}
   mqttchambertemperature:
-    _config_version: 2
+    _config_version: 3
     mqttTempTopic: test/chamber/temp
     mqttStateTopic: test/chamber/state
     mqttRequestedStateTopic: test/chamber/set
-    controlHeater: true
+    heaterMode: switch
     heaterOffOnPrintEnd: true
 printerConnection: {autoconnect: false}
+printerProfiles: {default: _default}
 ```
 
 The global API key still works on 2.0 but is removed in 2.1. On 2.1 and later, create an application key for the admin user instead.
@@ -112,6 +113,24 @@ Start a print with `curl -s -H "$H" -H "$J" -X POST $U/api/files/local/<file> -d
 | Setting off | off | print `tiny.gcode` | no `set off`; target stays 40.0 |
 | Script alternative | off, with `M141 S0` in *After print job completes* | print `tiny.gcode` | one `set off`; target 0.0 |
 
+Then switch to thermostat mode with a fan and a reading:
+
+```bash
+curl -s -o /dev/null -H "$H" -H "$J" -X POST $U/api/settings -d '{"plugins":{"mqttchambertemperature":{"heaterMode":"thermostat","mqttTargetTopic":"test/chamber/target","targetReadTopic":"test/chamber/tr","targetReadField":"target","fanEnabled":true,"fanIndex":3,"fanSetTopic":"test/fan/set","fanRunOnMinutes":0.2,"fanRunOnPercent":80,"readings":[{"key":"humidity","label":"Humidity","topic":"test/bme","field":"humidity","fahrenheit":false}]}}}'
+mosquitto_sub -p 18883 -v -t 'test/fan/#'
+```
+
+| Scenario | Action | Pass when |
+|---|---|---|
+| Thermostat target | `M141 S55`, then publish `{"target":48}` to `test/chamber/tr` | `target 55` is published; the chamber target reads 48.0 |
+| Reading | publish `{"humidity":45.5}` to `test/bme` | `/api/printer` lists `humidity` with actual 45.5 |
+| Fan index | `M106 P3 S255`, `M107 P3`, `M106 P0 S255` | `fan/set` gets `100`, then `0`, and nothing for `P0` |
+| Run-on | print `tiny.gcode` | `fan/set` gets `80`, then `0` about 12 seconds later |
+| New print during run-on | cancel `long.gcode`, start it again within 12 seconds | `fan/set` gets `80`, then one `0` when the print starts |
+| Manual command during run-on | cancel a print, then `M106 P3 S64` | `fan/set` gets `80`, then `25`, and no later `0` |
+
+To check an upgrade from before 0.1.0, start once with `_config_version: 2` and `controlHeater: true` in place of `heaterMode`. Afterwards `config.yaml` must read `heaterMode: switch`.
+
 Settings changed through the API take effect immediately, because saving re-reads the configuration; only code changes need an OctoPrint restart. Toggle the setting with `POST $U/api/settings` and `{"plugins":{"mqttchambertemperature":{"heaterOffOnPrintEnd":false}}}`. Set the script with `{"scripts":{"gcode":{"afterPrintDone":"M141 S0"}}}`, and clear it afterwards.
 
 ## Failure branches
@@ -124,7 +143,7 @@ Settings changed through the API take effect immediately, because saving re-read
 
 ## Done definition
 
-All five scenarios pass on the OctoPrint version you are releasing for. Keep `mqtt.log` and `base/logs/plugin_mqttchambertemperature.log` from the run, with the OctoPrint and MQTT plugin versions, as release evidence (for example, attach them to the release PR or note them in the release discussion).
+All scenarios in both tables pass on the OctoPrint version you are releasing for. Keep `mqtt.log` and `base/logs/plugin_mqttchambertemperature.log` from the run, with the OctoPrint and MQTT plugin versions, as release evidence (for example, attach them to the release PR or note them in the release discussion).
 
 ## Teardown
 

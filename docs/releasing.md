@@ -43,9 +43,10 @@ Promote an RC to stable when one real-hardware print with the change has behaved
    ```bash
    python3 -m py_compile octoprint_mqttchambertemperature/*.py setup.py
    ```
-4. The [local verification SOP](local-verification-sop.md) passes on the target OctoPrint version, run on the commit you are releasing. The version bump only touches `setup.py`, so a pass on the commit just before the bump counts.
-5. For heater behavior changes: one real-hardware print has run with the change (before stable; it may happen during the RC).
-6. README and [operator guide](operator-guide.md) describe any new or changed setting.
+4. The test suite passes, run with a Python that can import OctoPrint: `python -m pytest tests -q`.
+5. The [local verification SOP](local-verification-sop.md) passes on the target OctoPrint version, run on the commit you are releasing. The version bump only touches `setup.py`, so a pass on the commit just before the bump counts.
+6. For heater behavior changes: one real-hardware print has run with the change (before stable; it may happen during the RC).
+7. README and [operator guide](operator-guide.md) describe any new or changed setting.
 
 ## Procedure
 

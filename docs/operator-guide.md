@@ -7,8 +7,12 @@ Source of truth for everything below: `octoprint_mqttchambertemperature/__init__
 ## What the plugin does
 
 - Subscribes to an MQTT topic and shows its value as OctoPrint's **chamber** temperature.
-- Optionally controls an enclosure heater: when OctoPrint sends `M141 S<n>`, the plugin records `<n>` as the chamber target, publishes an ON or OFF value to an MQTT topic, and keeps the chamber near the target. The `M141` command itself is never sent to the printer.
+- Optionally controls an enclosure heater from `M141 S<n>`, in one of two ways: it switches the heater on and off itself, or it sends the target to a thermostat that does the regulating. With heater control on, `M141` is not sent to the printer.
 - Optionally turns the heater off when a print ends.
+- Optionally adds other readings, such as humidity or ambient temperature, to OctoPrint's temperature data.
+- Optionally controls an exhaust fan from `M106` and `M107` for one fan index, and can keep it running for a while after a print.
+
+The plugin is not a safety device. Keep the limits and cutoffs in the heater, the plug or the thermostat.
 
 The plugin does not talk to the broker itself. It uses the [MQTT plugin](https://plugins.octoprint.org/plugins/mqtt/), which must be installed and connected.
 
@@ -17,7 +21,7 @@ The plugin does not talk to the broker itself. It uses the [MQTT plugin](https:/
 1. The MQTT plugin is installed and connected to your broker. Without it, the plugin shows "MQTT Plugin does not appear to be installed" and does nothing.
 2. **Heated Chamber is enabled in the printer profile** (Settings → Printer Profiles → edit → Heated Chamber). Without it OctoPrint does not display chamber temperatures, and it drops every `M141` before this plugin sees it. After changing the profile, **disconnect and reconnect the printer**: the connection reads the profile when it connects.
 3. Something publishes the chamber temperature to MQTT, for example an ESP8266/ESP32 sensor or a Home Assistant automation.
-4. For heater control: something switches the heater from an MQTT topic and reports its state on another, for example a smart plug bridged through Home Assistant.
+4. For Switch heater control: something switches the heater from an MQTT topic and reports its state on another, for example a smart plug bridged through Home Assistant.
 
 ## Settings reference
 
@@ -39,18 +43,61 @@ All settings live under Settings → MQTT Chamber Temperature. Saving re-subscri
 
 ### Temperature Control
 
-Shown only when **Control Temperature** is on.
+**Heater Control** (`heaterMode`, default `off`) picks what `M141` does:
+
+| Choice | Stored as | What it does |
+|---|---|---|
+| Off | `off` | The plugin leaves `M141` alone. It goes to the printer. |
+| Switch heater on/off | `switch` | The plugin publishes ON and OFF and keeps the chamber near the target. |
+| Send target to a thermostat | `thermostat` | The plugin publishes the target number. The thermostat does the rest. |
+
+Versions before 0.1.0 had a **Control Temperature** checkbox. An upgrade turns a ticked box into Switch, which publishes the same values as before, and an empty box into Off.
+
+**Turn Heater Off When Print Ends** (`heaterOffOnPrintEnd`, default off) shows for Switch and Thermostat. It sets the target to 0 and turns the heater off when a print finishes, fails or is cancelled.
+
+#### Switch settings
 
 | Setting | Key | Default | What it does |
 |---|---|---|---|
-| Control Temperature | `controlHeater` | off | Enables heater control through `M141`. |
 | Current State Topic | `mqttStateTopic` | empty | Topic the heater reports its state on. Required for automatic over-temperature shutoff (see below). |
 | Requested State Topic | `mqttRequestedStateTopic` | empty | Topic the plugin publishes ON/OFF requests to. Required for any heater control. |
 | State ON Value | `stateOnValue` | `on` | Payload meaning "on", both received and published. |
 | State OFF Value | `stateOffValue` | `off` | Payload meaning "off", published. |
 | One Shot Heating | `oneShotHeating` | off | Heat once to the target, then set the target to 0. No cycling. |
-| Turn Heater Off When Print Ends | `heaterOffOnPrintEnd` | off | Sets the target to 0 and turns the heater off when a print finishes, fails or is cancelled. |
 | Temperature Hysteresis | `heaterHysteresis` | `1.0` | Degrees below the target before the heater is turned back on. Hidden when One Shot Heating is on. |
+
+#### Thermostat settings
+
+| Setting | Key | Default | What it does |
+|---|---|---|---|
+| Target Topic | `mqttTargetTopic` | empty | Topic the target number is published to. Required. |
+| Send whole numbers | `targetWholeNumbers` | on | Rounds the target, so `M141 S40.6` sends `41`. Off sends one decimal. |
+| Thermostat uses Fahrenheit | `targetFahrenheit` | off | Sends the target, and reads it back, in °F. `M141 S0` still sends `0`, meaning off. |
+| Target Read-back Topic | `targetReadTopic` | empty | Optional. Topic the thermostat reports its target on. OctoPrint then shows that value. |
+| Read-back JSONPATH | `targetReadField` | empty | Optional. Where the target is in a JSON payload. Empty means a plain number. |
+
+### Exhaust Fan
+
+| Setting | Key | Default | What it does |
+|---|---|---|---|
+| Control an exhaust fan | `fanEnabled` | off | Enables fan control. It also needs a Set Topic. |
+| Fan Index (P) | `fanIndex` | `1` | `M106` and `M107` with this `P` go to MQTT instead of the printer. Pick an index your printer does not use. |
+| Set Topic | `fanSetTopic` | empty | Topic the fan command is published to. |
+| Payload Style | `fanPayload` | `percent` | `percent` sends `0` to `100`. `onoff` sends the ON or OFF value. |
+| Fan ON / OFF Value | `fanOnValue`, `fanOffValue` | `on`, `off` | Payloads for the on/off style. Also recognized on the state topic in both styles. |
+| State Topic | `fanStateTopic` | empty | Optional. Topic the fan reports on. Needed to see the fan in the temperature data. |
+| State JSONPATH | `fanStateField` | empty | Optional. Where the state is in a JSON payload. |
+| Run-on minutes after print end | `fanRunOnMinutes` | `0` | How long the fan runs after a print ends. `0` turns run-on off. |
+| Run-on percent | `fanRunOnPercent` | `100` | Fan speed during the run-on. |
+
+### Extra Readings
+
+| Setting | Key | Default | What it does |
+|---|---|---|---|
+| The table | `readings` | empty | One row per reading: Key, Label, Topic, JSONPath and Fahrenheit. |
+| Drop a reading after N seconds without a message | `readingMaxAge` | `300` | Older readings are left out, so a dead sensor shows a gap. Applies to the fan state too. |
+
+A key starts with a letter and holds only letters, digits and `_`. `T`, `T0` and so on, `B`, `C` and `exhaust` are reserved, in any case. A row with a bad key, a repeated key or no topic is skipped, and the plugin log says why.
 
 ## MQTT topic contract
 
@@ -59,13 +106,31 @@ Shown only when **Control Temperature** is on.
 | Subscribed Topic | broker → plugin | A number such as `23.4`, or JSON when Parse from JSON is on. |
 | Current State Topic | broker → plugin | The heater's current state. Compared exactly to State ON Value. |
 | Requested State Topic | plugin → broker | State ON Value or State OFF Value. |
+| Target Topic | plugin → broker | The target number. `0` means off. |
+| Target Read-back Topic | broker → plugin | A number, or JSON with a JSONPath. |
+| Fan Set Topic | plugin → broker | `0` to `100`, or the fan ON or OFF value. |
+| Fan State Topic | broker → plugin | A percentage, the ON or OFF value, or JSON `true` or `false`. |
+| A reading's topic | broker → plugin | A number, or JSON with a JSONPath. Several readings can share one topic. |
+
+The plugin publishes nothing at startup, at shutdown or when you save settings, and never sets the retain flag. A payload that is not a usable number, such as `nan` from a failed sensor, is logged and the last good value stays.
 
 ## How heater control behaves
+
+### Switch
 
 - `M141 S40` (from the temperature controls, a preset, or G-code) sets the target to 40 and publishes ON. `M141 S0` sets it to 0 and publishes OFF.
 - On each temperature message, if the chamber is above the target and the heater reports ON, the plugin turns it off. With One Shot Heating, it does this by setting the target to 0. This needs Current State Topic: until the heater has reported ON there, the plugin never turns it off for being over temperature. `M141 S0` still turns it off.
 - Without One Shot Heating, if the chamber drops below target minus hysteresis and the heater is not ON, the plugin publishes ON.
-- With **Turn Heater Off When Print Ends** on, a finished, failed or cancelled print sets the target to 0 and publishes OFF. A **paused** print keeps the heater running, because it expects a warm chamber on resume. A cancel fires both "cancelled" and "failed" events, but OFF is published only once.
+
+### Thermostat
+
+- `M141 S55` publishes `55` to the Target Topic, and `M141 S0` publishes `0`. Temperature messages never make the plugin publish anything.
+- With a read-back topic set, OctoPrint shows the target the thermostat reports. If the thermostat caps 55 at 48, you see 48.
+- There is no maximum in the plugin. The thermostat owns its limits.
+
+### When a print ends
+
+- With **Turn Heater Off When Print Ends** on, a finished, failed or cancelled print sets the target to 0 and publishes OFF, or `0` in thermostat mode. A **paused** print keeps the heater running, because it expects a warm chamber on resume. A cancel fires both "cancelled" and "failed" events, but it is published only once.
 
 ### No-code alternative for print end
 
@@ -74,6 +139,20 @@ Without the setting, you can add `M141 S0` to Settings → GCODE Scripts → *Af
 ### Chamber temperature presets
 
 OctoPrint's temperature profiles (Settings → Temperatures) already have a Chamber column. It appears once Heated Chamber is enabled in the printer profile.
+
+## How the exhaust fan behaves
+
+- With index 3 chosen, `M106 P3 S255` publishes `100`, `M106 P3 S128` publishes `50` and `M107 P3` publishes `0`. A fan command with another `P`, or none, goes to the printer as usual.
+- The `exhaust` value in the temperature data is what the State Topic reports. The plugin never shows the speed it asked for as if it were real.
+- **Run-on:** when a print finishes, fails or is cancelled, the fan goes to the run-on percent, then off after the set minutes. Starting a new print ends the run-on and turns the fan off. Sending your own fan command, by G-code or from another plugin, cancels the run-on and your command stands.
+- If OctoPrint shuts down or restarts during a run-on, the off is not sent and the fan keeps running until something turns it off.
+- The plugin does not stop the fan and the heater from running together.
+
+## Seeing humidity and other readings
+
+OctoPrint's built-in temperature graph ignores extra readings. The [PlotlyTempGraph](https://plugins.octoprint.org/plugins/plotlytempgraph/) plugin draws them without any setup. To give one a name and its own panel, add an entry in that plugin's settings with the identifier `<key> actual`, such as `humidity actual`, and tick its sub plot option.
+
+Readings reach OctoPrint only while a printer is connected and reporting temperatures.
 
 ## Logs
 
@@ -96,12 +175,16 @@ If no chamber temperature appears, check in this order:
 | Notice "MQTT Plugin does not appear to be installed" | MQTT plugin missing or not loaded | Install it and restart OctoPrint. |
 | Notice "Unable to subscribe to [topic]" | Topic rejected by the MQTT plugin | Check the topic name in your broker, for example with MQTT Explorer's copy button. |
 | Temperature never updates | Wrong topic, or payload not a number | Turn on Parse from JSON with a JSONPath, or publish a bare number. |
+| Heater Control is Thermostat and nothing is published | Target Topic is empty | Set it. The plugin log says `no target topic is set`. |
+| The shown target jumps back after you set it | The thermostat reported a different target | Check the thermostat's own limits, and the Read-back topic and JSONPATH. |
+| A reading is missing | No recent message, a skipped row, or no printer connected | Check the topic with an MQTT client, then the plugin log for `skipping extra reading`. |
+| `M106` still drives the printer's fan | No `P` in the command, or a different index | Use `M106 P<index>` with the index from the settings. |
 | Heater turns back on after you set it off | OFF was published but the target stayed above 0 | Turn heaters off with `M141 S0` or the temperature controls, not by publishing OFF yourself. |
 
 ## OctoPrint 2.0
 
-Tested against OctoPrint 2.0.0rc5 (a release candidate, not 2.0.0 final) with its virtual printer and the bundled serial connector. Monitoring, heater control, pause handling, the print-end shutoff and the GCODE-script alternative all worked. Not yet tested: 2.0.0 final, 2.1, and real hardware on 2.0. Notes:
+Tested against OctoPrint 2.0.0rc5 (a release candidate, not 2.0.0 final) with its virtual printer and the bundled serial connector. That run covered version 0.0.4rc1: monitoring, heater control, pause handling, the print-end shutoff and the GCODE-script alternative all worked. The 0.1.0 features were tested on OctoPrint 1.11.8 only. Not yet tested: 2.0.0 final, 2.1, and real hardware on 2.0. Notes:
 
 - Installing from the release zip, which is what Software Update does, works on 2.0. A development install with `pip install -e .` fails on 2.0. See the [local verification SOP](local-verification-sop.md) for the workaround.
-- OctoPrint 2.0 logs two warnings about this plugin at startup: its templates are not autoescaped, and its API does not declare `is_api_protected`. Neither affects function on 2.0. OctoPrint 2.1.0 will enforce autoescaping, so the settings page needs a review before 2.1.
+- OctoPrint 2.0 logs a warning at startup that this plugin's templates are not autoescaped. It does not affect function on 2.0. OctoPrint 2.1.0 will enforce autoescaping, so the settings page needs a review before 2.1.
 - Printers that use a non-serial connector in 2.0 have not been tested. The `M141` hook may not fire there.
