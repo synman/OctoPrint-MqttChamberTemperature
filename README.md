@@ -49,6 +49,19 @@ Full settings reference, heater behavior and troubleshooting: [Operator Guide](d
 
 The easiest way to manage temperature control is by use of a [miniature heater](https://www.amazon.com/dp/B07573FKSG) connected to a Home Assistant integrated power plug such as the [TP-LINK HS103](https://www.tp-link.com/us/home-networking/smart-plug/hs103/).  Creating automations for managing the requested and actual power state values via MQTT is then fairly trivial.
 
+## Humidity and other readings
+
+A reading is any other number your sensor publishes over MQTT, such as humidity or ambient temperature. Each reading has a key, a label, an MQTT topic, an optional JSONPath (empty means the payload is a plain number) and a Fahrenheit checkbox. Readings are passed to OctoPrint's temperature data under their key.
+
+Example: a BME280 sensor publishing `{"humidity": 45.5, "temperature": 21.3}` to `sensor/bme280` needs two readings:
+
+* key `humidity`, topic `sensor/bme280`, JSONPath `$.humidity`
+* key `ambient`, topic `sensor/bme280`, JSONPath `$.temperature`
+
+The stock temperature graph ignores readings. To graph them, install the PlotlyTempGraph plugin, add one `name_map` entry per key with the identifier `<key> actual` (for example `humidity actual`), and turn on its sub plot option for humidity.
+
+A reading is dropped after the "Drop a reading after N seconds without a message" value (default 300) passes with no message. Readings only update while the printer is connected and reporting temperatures.
+
 ## Project structure
 
 | Path | What it is |

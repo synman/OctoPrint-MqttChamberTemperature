@@ -14,7 +14,11 @@ import logging.handlers
 import octoprint.plugin
 import json
 import re
+import time
 from jsonpath_ng import jsonpath, parse
+
+READING_KEY_RE = r"[A-Za-z][A-Za-z0-9_]*"
+RESERVED_KEY_RE = r"(T\d*|B|C)"
 
 class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
                               octoprint.plugin.TemplatePlugin,
@@ -33,6 +37,11 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
 
         # topic -> list of handler(message) callables
         self._readers = {}
+
+        # extra readings: key -> definition, and key -> (value, monotonic time received)
+        self._reading_defs = {}
+        self._readings = {}
+        self.readingMaxAge = 300
 
         self.last_chamber_temp = 0.0
         self.last_chamber_temp_target = 0.0
@@ -91,7 +100,9 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             stateOnValue = "on",
             stateOffValue = "off",
             parseJson = False,
-            jsonPath = ""
+            jsonPath = "",
+            readings = [],
+            readingMaxAge = 300
         )
 
     def on_after_startup(self):
@@ -134,14 +145,17 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
                 self.mqtt_unsubscribe = helpers["mqtt_unsubscribe"]
                 self._logger.debug("mqtt_unsubscribe registered")
 
-        self._readers = {}
-        self._add_reader(self.mqttTempTopic, self._on_temp_message)
+        # built whole, then swapped in once, so the MQTT thread never sees a partial map
+        readers = {}
+        self._add_reader(readers, self.mqttTempTopic, self._on_temp_message)
         if self.heaterMode == "switch":
-            self._add_reader(self.mqttStateTopic, self._on_state_message)
+            self._add_reader(readers, self.mqttStateTopic, self._on_state_message)
         if self.heaterMode == "thermostat":
-            self._add_reader(self.targetReadTopic, self._on_target_message)
+            self._add_reader(readers, self.targetReadTopic, self._on_target_message)
+        self._load_readings(readers)
+        self._readers = readers
         if self.mqtt_subscribe is not None:
-            for topic in self._readers:
+            for topic in readers:
                 self._subscribe(topic)
 
         if self.mqtt_publish is None or self.mqtt_subscribe is None or self.mqtt_unsubscribe is None:
@@ -241,10 +255,10 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             except Exception:
                 self._logger.exception("handler failed for topic [{}]".format(topic))
 
-    def _add_reader(self, topic, handler):
+    def _add_reader(self, readers, topic, handler):
         if not topic:
             return
-        self._readers.setdefault(topic, []).append(handler)
+        readers.setdefault(topic, []).append(handler)
 
     def _subscribe(self, topic):
         try:
@@ -313,6 +327,68 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             raise ValueError("the jsonpath {expr} does not match in {msg}".format(expr=field, msg=text))
         return float(matches[0].value)
 
+    def _now(self):
+        return time.monotonic()
+
+    def _reading_problem(self, key, topic, field, defs):
+        if not all(isinstance(value, str) for value in (key, topic, field)):
+            return "key, topic and field must be text"
+        if not re.fullmatch(READING_KEY_RE, key):
+            return "key must start with a letter and contain only letters, digits or _"
+        if re.fullmatch(RESERVED_KEY_RE, key, re.IGNORECASE):
+            return "key is reserved for the chamber temperature"
+        if key.lower() == "exhaust":
+            return "key is reserved"
+        if key in defs:
+            return "duplicate key"
+        if not topic:
+            return "topic is empty"
+        return None
+
+    def _make_reading_handler(self, reading):
+        def handler(message):
+            value = self._read_value(message, reading["field"])
+            if reading["fahrenheit"]:
+                value = (value - 32.0) / 1.8
+            self._readings[reading["key"]] = (round(value, 2), self._now())
+        return handler
+
+    def _load_readings(self, readers):
+        # the temperatures hook reads self._reading_defs on the printer thread, so it is built whole and assigned once
+        entries = self._settings.get(["readings"])
+        if entries is None:
+            entries = []
+        elif not isinstance(entries, list):
+            self._logger.warning("readings setting is not a list, ignoring it")
+            entries = []
+        max_age = self._settings.get_int(["readingMaxAge"])
+        max_age = max_age if max_age is not None and max_age >= 1 else 300
+
+        defs = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                self._logger.warning("skipping extra reading [{}]: not an object".format(entry))
+                continue
+            key = entry.get("key")
+            topic = entry.get("topic")
+            field = entry.get("field")
+            if field is None:
+                field = ""
+            problem = self._reading_problem(key, topic, field, defs)
+            if problem:
+                self._logger.warning("skipping extra reading [{}]: {}".format(key, problem))
+                continue
+            reading = dict(key=key, topic=topic, field=field, fahrenheit=entry.get("fahrenheit"))
+            defs[key] = reading
+            self._add_reader(readers, topic, self._make_reading_handler(reading))
+
+        # a reading removed by a settings save drops its value; kept readings keep theirs
+        for key in list(self._readings):
+            if key not in defs:
+                del self._readings[key]
+        self.readingMaxAge = max_age
+        self._reading_defs = defs
+
     def _parse_s(self, cmd):
         match = re.search(r"(?<![A-Za-z])S\s*(-?\d+(?:\.\d+)?)", cmd.split(";")[0])
         return float(match.group(1)) if match else None
@@ -347,6 +423,17 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         chamber["C"] = (self.last_chamber_temp, self.last_chamber_temp_target)
 
         parsed_temps.update(chamber)
+
+        # the for statement takes one snapshot of the published definitions; each value is read once, since a settings save may evict it at any time
+        max_age = self.readingMaxAge
+        now = self._now()
+        for key in self._reading_defs:
+            entry = self._readings.get(key)
+            if entry is None or key in parsed_temps:
+                continue
+            value, received = entry
+            if now - received <= max_age:
+                parsed_temps[key] = (value, None)
         # self._logger.debug("on_temperatures_received: {}".format(parsed_temps))
         return parsed_temps
 

@@ -14,6 +14,16 @@ _AUTO = object()
 Rig = namedtuple("Rig", "plugin mqtt printer pm")
 
 
+def _parse_number(convert, value):
+    # OctoPrint returns None for a blank or non-numeric value rather than raising
+    if value is None:
+        return None
+    try:
+        return convert(value)
+    except (TypeError, ValueError):
+        return None
+
+
 class FakeSettings(object):
     def __init__(self, values):
         self.data = dict(values)
@@ -25,10 +35,10 @@ class FakeSettings(object):
         return bool(self.get(path))
 
     def get_float(self, path, *args, **kwargs):
-        return float(self.get(path))
+        return _parse_number(float, self.get(path))
 
     def get_int(self, path, *args, **kwargs):
-        return int(self.get(path))
+        return _parse_number(int, self.get(path))
 
     def set(self, path, value, *args, **kwargs):
         self.data[path[0]] = value

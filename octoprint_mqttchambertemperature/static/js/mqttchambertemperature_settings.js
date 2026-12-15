@@ -61,6 +61,20 @@ $(function() {
             event.target.select();
         }, 0);
       };
+
+      self.addReading = function () {
+        self.settings.plugins.mqttchambertemperature.readings.push({
+          key: ko.observable(""),
+          label: ko.observable(""),
+          topic: ko.observable(""),
+          field: ko.observable(""),
+          fahrenheit: ko.observable(false)
+        });
+      };
+
+      self.removeReading = function (item) {
+        self.settings.plugins.mqttchambertemperature.readings.remove(item);
+      };
       
       ko.bindingHandlers.numeric = {
           init: function (element, valueAccessor) {

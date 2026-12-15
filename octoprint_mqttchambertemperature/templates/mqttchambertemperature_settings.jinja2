@@ -173,6 +173,35 @@
 				</label>
 			</div>
 <!-- /ko -->
+
+		<h5><b>Extra Readings</b></h5>
+
+		<p class="help-block">These readings do not show in OctoPrint's built-in graph; PlotlyTempGraph draws them.</p>
+
+		<table class="table table-condensed">
+			<thead>
+				<tr><th>Key</th><th>Label</th><th>Topic</th><th>JSONPath</th><th>Fahrenheit</th><th></th></tr>
+			</thead>
+			<tbody data-bind="foreach: settings.plugins.mqttchambertemperature.readings">
+				<tr>
+					<td><input type="text" class="input-mini" style="width: 110px" data-bind="value: key"></td>
+					<td><input type="text" class="input-mini" style="width: 130px" data-bind="value: label"></td>
+					<td><input type="text" class="input-mini" style="width: 220px" data-bind="value: topic"></td>
+					<td><input type="text" class="input-mini" style="width: 150px" data-bind="value: field"></td>
+					<td><input type="checkbox" data-bind="checked: fahrenheit"></td>
+					<td><button type="button" class="btn btn-danger btn-mini" data-bind="click: function() { $root.removeReading($data) }">Remove</button></td>
+				</tr>
+			</tbody>
+		</table>
+		<button type="button" class="btn" data-bind="click: function() { $root.addReading() }">Add reading</button>
+
+		<br/>
+		<br/>
+
+		<label class="control-label">Drop a reading after N seconds without a message</label>
+		<div class="controls">
+			<input type="text" class="input-mini" style="width: 70px" data-bind="numeric, value: settings.plugins.mqttchambertemperature.readingMaxAge"> seconds
+		</div>
 	</div>
 </div>
 </form>
