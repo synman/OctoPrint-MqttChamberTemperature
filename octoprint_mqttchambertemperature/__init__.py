@@ -137,8 +137,8 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         log_handler = CleaningTimedRotatingFileHandler(self._settings.get_plugin_logfile_path(), when="D", backupCount=3)
         log_handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
 
+        # no setLevel here: the level comes from OctoPrint's Logging page, and a saved level must outlive a restart
         self._logger.addHandler(log_handler)
-        self._logger.setLevel(logging.INFO)
 
     # #~~ SettingsPlugin mixin
     def get_settings_defaults(self):

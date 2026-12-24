@@ -161,7 +161,7 @@ Readings reach OctoPrint only while a printer is connected and reporting tempera
 
 ## Logs
 
-The plugin writes to its own log file, `plugin_mqttchambertemperature.log`, in OctoPrint's logs folder (Settings → Logs). It rotates daily and keeps 3 old files. Its lines do not appear in `octoprint.log`. The default level is INFO; the print-end shutoff logs `print ended [<event>], turning chamber heater off`.
+The plugin writes to its own log file, `plugin_mqttchambertemperature.log`, in OctoPrint's logs folder (Settings → Logs). It rotates daily and keeps 3 old files. Its lines do not appear in `octoprint.log`. The default level is INFO. To change it, open Settings → Logging and set `octoprint.plugins.mqttchambertemperature` to DEBUG; it takes effect at once, needs no restart and is kept across restarts. The print-end shutoff logs `print ended [<event>], turning chamber heater off`.
 
 ## Troubleshooting
 
