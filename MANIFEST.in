@@ -1,4 +1,4 @@
 include README.md
-recursive-include octoprint_bettergrblsupport/templates *
-recursive-include octoprint_bettergrblsupport/translations *
-recursive-include octoprint_bettergrblsupport/static *
+recursive-include octoprint_mqttchambertemperature/templates *
+recursive-include octoprint_mqttchambertemperature/translations *
+recursive-include octoprint_mqttchambertemperature/static *

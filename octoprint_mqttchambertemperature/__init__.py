@@ -244,7 +244,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
                 self._subscribe(topic)
 
         if self.mqtt_publish is None or self.mqtt_subscribe is None or self.mqtt_unsubscribe is None:
-            self._logger.warn("MQTT plugin does not appear to be installed")
+            self._logger.warning("MQTT plugin does not appear to be installed")
 
             # need to rethink this
             self._plugin_manager.send_plugin_message(self._identifier, dict(type="simple_notify",

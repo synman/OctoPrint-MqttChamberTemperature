@@ -33,7 +33,7 @@ plugin_url = "https://github.com/synman/OctoPrint-MqttChamberTemperature"
 plugin_license = "WTFPL"
 
 # Any additional requirements besides OctoPrint should be listed here
-plugin_requires = [ "jsonpath_ng" ]
+plugin_requires = [ "flask", "jsonpath_ng" ]
 
 ### --------------------------------------------------------------------------------------------------------------------
 ### More advanced options that you usually shouldn't have to touch follow after this point

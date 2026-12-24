@@ -26,6 +26,16 @@ https://github.com/synman/OctoPrint-MqttChamberTemperature/archive/main.zip
 
 Restart OctoPrint after installing. Updates arrive through OctoPrint's Software Update, from the Stable channel or, if you opt in, the Release Candidate channel.
 
+## Dependencies
+
+Always needed:
+
+* OctoPrint, the host this plugin runs in. The plugin never installs OctoPrint itself.
+* The [MQTT plugin](https://plugins.octoprint.org/plugins/mqtt/) and an MQTT broker it can reach. Install the plugin yourself; this one does not pull it in.
+* `flask` and `jsonpath_ng`, named in `setup.py`. OctoPrint already installs `flask`, which the API answers use. `jsonpath_ng` reads a value out of a JSON payload and is installed with this plugin.
+
+Only to run the tests: `pytest` and the other packages in `requirements-dev.txt`.
+
 ## Quick start
 
 1. Install and configure the [MQTT plugin](https://plugins.octoprint.org/plugins/mqtt/) so it connects to your broker.
