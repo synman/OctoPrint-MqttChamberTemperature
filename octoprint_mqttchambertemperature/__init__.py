@@ -6,10 +6,11 @@
 
 from __future__ import absolute_import
 from octoprint.events import Events
-from octoprint.logging.handlers import CleaningTimedRotatingFileHandler
 
+import glob
 import logging
 import logging.handlers
+import os
 
 import octoprint.access.permissions
 import octoprint.plugin
@@ -26,6 +27,10 @@ RESERVED_KEY_RE = r"(T\d*|B|C|tool\d*|bed|chamber|time)"
 S_NUMBER_RE = r"-?(?:\d+\.?\d*|\.\d+)"
 RETRY_SECONDS = 5
 MAX_RUN_ON_MINUTES = 1440
+# the plugin's own log: one file of at most LOG_BYTES and LOG_KEPT rotated ones, each dropped after LOG_DAYS days
+LOG_BYTES = 5 * 1024 * 1024
+LOG_KEPT = 3
+LOG_DAYS = 30
 
 def _finite_float(value):
     try:
@@ -134,11 +139,23 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
     def initialize(self):
         self._logger.propagate = False
 
-        log_handler = CleaningTimedRotatingFileHandler(self._settings.get_plugin_logfile_path(), when="D", backupCount=3)
+        path = self._settings.get_plugin_logfile_path()
+        log_handler = logging.handlers.RotatingFileHandler(path, maxBytes=LOG_BYTES, backupCount=LOG_KEPT, encoding="utf-8")
         log_handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
 
         # no setLevel here: the level comes from OctoPrint's Logging page, and a saved level must outlive a restart
         self._logger.addHandler(log_handler)
+        self._drop_old_logs(path)
+
+    # the size cap bounds the folder; this ends the life of a rotated file on a quiet node, and of the dated files
+    # that an earlier version left behind
+    def _drop_old_logs(self, path):
+        for name in glob.glob(glob.escape(path) + ".*"):
+            try:
+                if time.time() - os.path.getmtime(name) > LOG_DAYS * 86400:
+                    os.remove(name)
+            except OSError as e:
+                self._logger.warning("unable to remove the old log file %s: %s", name, e)
 
     # #~~ SettingsPlugin mixin
     def get_settings_defaults(self):
@@ -186,7 +203,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
 
         mode = self._settings.get(["heaterMode"])
         if mode not in ("off", "switch", "thermostat"):
-            self._logger.warning("unknown heaterMode [{}], treating as off".format(mode))
+            self._logger.warning("unknown heaterMode [%s], treating as off", mode)
             mode = "off"
         self.heaterMode = mode
         self.mqttTargetTopic = self._settings.get(["mqttTargetTopic"])
@@ -262,7 +279,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
 
 
     def on_settings_migrate(self, target, current):
-        self._logger.debug("__init__: on_settings_migrate target=[{}] current=[{}]".format(target, current))
+        self._logger.debug("__init__: on_settings_migrate target=[%s] current=[%s]", target, current)
         if current is None or current < 2:
             mqttTopic = self._settings.get(["mqttTopic"])
             if mqttTopic is not None:
@@ -279,7 +296,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
 
 
     def on_settings_save(self, data):
-        self._logger.debug("__init__: on_settings_save data=[{}]".format(data))
+        self._logger.debug("__init__: on_settings_save data=[%s]", data)
         self._logger.debug("saving settings")
         before = self._kept_snapshot()
         octoprint.plugin.SettingsPlugin.on_settings_save(self, data)
@@ -388,7 +405,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
                 return
             if self.last_chamber_temp_target <= 0.0 and self._commanded_target <= 0.0:
                 return
-            self._logger.info("print ended [{}], turning chamber heater off".format(event))
+            self._logger.info("print ended [%s], turning chamber heater off", event)
             self._apply_target_locked(0.0)
 
 
@@ -397,8 +414,12 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         # _stopped is set first, and the run-on cancel is in the same hold, so no run-on can start after it
         with self._fan_lock:
             self._stopped = True
+            if self._run_on_timer is not None:
+                self._logger.info("shutting down, exhaust fan run-on cancelled and nothing sent")
             self._cancel_run_on_locked()
         with self._out_lock:
+            if self._undelivered:
+                self._logger.warning("shutting down, commands never delivered are dropped: %s", dict(self._undelivered))
             self._undelivered.clear()
             if self._retry_timer is not None:
                 self._retry_timer.cancel()
@@ -418,17 +439,21 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
     def on_api_command(self, command, data):
         if not octoprint.access.permissions.Permissions.CONTROL.can():
             flask.abort(403)
+        error, status = None, 200
         try:
             if command == "set_target":
                 accepted = self.helper_set_target(data.get("target"))
             elif command == "set_fan":
                 accepted = self.helper_set_fan(data.get("percent"))
             else:
-                return flask.jsonify(error="unknown command [{}]".format(command)), 400
+                accepted, error, status = False, "unknown command [{}]".format(command), 400
         except (ValueError, TypeError) as e:
-            return flask.jsonify(error=str(e)), 400
+            accepted, error, status = False, str(e), 400
+        if not accepted and error is None:
+            error, status = self._refusal(command), 409
+        self._logger.debug("API command [%s] data=[%s] answered %d %s", command, data, status, error or "ok")
         if not accepted:
-            return flask.jsonify(error=self._refusal(command)), 409
+            return flask.jsonify(error=error), status
         return flask.jsonify(self.helper_state())
 
     # the one place that decides whether a helper command is refused: the reason, or None when it may run
@@ -497,27 +522,31 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
     # True when the command was accepted: sent, or kept for delivery when the broker comes back
     def helper_set_target(self, target):
         value = _helper_number(target)
-        if self._refusal("set_target") is not None:
+        refusal = self._refusal("set_target")
+        self._logger.debug("set_target [%s] %s", value, refusal or "accepted")
+        if refusal is not None:
             return False
         self._apply_target(value)
         return True
 
     def helper_set_fan(self, percent):
         value = _helper_number(percent)
-        if self._refusal("set_fan") is not None:
+        refusal = self._refusal("set_fan")
+        self._logger.debug("set_fan [%s] %s", value, refusal or "accepted")
+        if refusal is not None:
             return False
         self._fan_command(int(round(value)))
         return True
 
 
     def on_mqtt_subscription(self, topic, message, retained=None, qos=None, *args, **kwargs):
-        self._logger.debug("Received message for {topic}: {message}".format(**locals()))
+        self._logger.debug("Received message for %s: %s", topic, message)
 
         for handler in self._readers.get(topic, []):
             try:
                 handler(message)
             except Exception:
-                self._logger.exception("handler failed for topic [{}]".format(topic))
+                self._logger.exception("handler failed for topic [%s]", topic)
 
     def _add_reader(self, readers, topic, handler):
         if not topic:
@@ -527,9 +556,9 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
     def _subscribe(self, topic):
         try:
             self.mqtt_subscribe(topic, self.on_mqtt_subscription)
-            self._logger.debug("subscribed to [" + topic + "]")
+            self._logger.debug("subscribed to [%s]", topic)
         except Exception:
-            self._logger.warning("unable to subscribe to [" + topic + "]")
+            self._logger.warning("unable to subscribe to [%s]", topic)
             self._plugin_manager.send_plugin_message(self._identifier, dict(type="simple_notify",
                                                                             title="MQTT Chamber Temperature",
                                                                             text="Unable to subscribe to [" + topic + "].",
@@ -550,7 +579,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             match = jsonpath_expression.find(json_data)
 
             if len(match) == 0:
-                self._logger.error("The jsonpath {expr} does not match in {msg}".format(expr = self.jsonPath, msg = message))
+                self._logger.error("The jsonpath %s does not match in %s", self.jsonPath, message)
                 return
 
             temperature = _finite_float(match[0].value)
@@ -576,7 +605,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
 
     def _on_state_message(self, message):
         self.last_chamber_state = message.decode("utf-8") if isinstance(message, bytes) else message
-        self._logger.debug("last chamber state = [" + self.last_chamber_state + "]")
+        self._logger.debug("last chamber state = [%s]", self.last_chamber_state)
 
     def _on_fan_state_message(self, message):
         raw = self._extract_value(message, self.fanStateField)
@@ -667,7 +696,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         defs = {}
         for entry in entries:
             if not isinstance(entry, dict):
-                self._logger.warning("skipping extra reading [{}]: not an object".format(entry))
+                self._logger.warning("skipping extra reading [%s]: not an object", entry)
                 continue
             key = entry.get("key")
             topic = entry.get("topic")
@@ -676,7 +705,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
                 field = ""
             problem = self._reading_problem(key, topic, field, defs)
             if problem:
-                self._logger.warning("skipping extra reading [{}]: {}".format(key, problem))
+                self._logger.warning("skipping extra reading [%s]: %s", key, problem)
                 continue
             reading = dict(key=key, label=entry.get("label", ""), topic=topic, field=field, fahrenheit=entry.get("fahrenheit"))
             defs[key] = reading
@@ -761,6 +790,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
     # the caller holds _fan_lock; ends the run-on by sending the off stored when it started, to the topic it stored
     def _end_run_on_locked(self):
         topic, payload = self._run_on_off
+        self._logger.info("exhaust fan run-on ended, sending the off")
         self._cancel_run_on_locked()
         self._publish(topic, payload)
         self.last_fan_commanded = 0
@@ -818,6 +848,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
                 self._logger.exception("run-on timer did not start, nothing published")
                 self._cancel_run_on_locked()
                 return
+            self._logger.info("print ended, exhaust fan runs on at %s%% for %g minutes", self.fanRunOnPercent, self.fanRunOnMinutes)
             self._fan_publish(self.fanRunOnPercent)
 
     def _run_on_expired(self, timer):
@@ -833,7 +864,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             if self._stopped:
                 return False
             if self.mqtt_publish is None:
-                self._logger.warning("MQTT plugin not available, not sent to [{}]".format(topic))
+                self._logger.warning("MQTT plugin not available, not sent to [%s]", topic)
                 return False
             try:
                 sent = self.mqtt_publish(topic, payload, retained=False, qos=1) is not False
@@ -841,11 +872,12 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
                 # a raise is not a refusal the broker may take later: log once per topic, keep nothing for it
                 if topic not in self._raise_logged:
                     self._raise_logged.add(topic)
-                    self._logger.warning("publish to [{}] raised, not kept: {}".format(topic, e))
+                    self._logger.warning("publish to [%s] raised, not kept: %s", topic, e)
                 self._undelivered.pop(topic, None)
                 return False
 
             if sent:
+                self._logger.debug("sent [%s] to [%s]", payload, topic)
                 self._raise_logged.discard(topic)
                 if topic in self._undelivered:
                     del self._undelivered[topic]
@@ -854,7 +886,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
                 return True
 
             if topic not in self._undelivered:
-                self._logger.warning("publish to [{}] not sent, kept for retry".format(topic))
+                self._logger.warning("publish to [%s] not sent, kept for retry", topic)
             self._undelivered[topic] = payload
             self._arm_retry_locked()
             return False
@@ -870,7 +902,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         except Exception as e:
             if not self._retry_failure_logged:
                 self._retry_failure_logged = True
-                self._logger.warning("retry timer did not start, kept commands wait for the next publish: {}".format(e))
+                self._logger.warning("retry timer did not start, kept commands wait for the next publish: %s", e)
             return
         self._retry_failure_logged = False
         self._retry_timer = timer
@@ -881,6 +913,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             self._retry_timer = None
             for topic, payload in list(self._undelivered.items()):
                 self._publish(topic, payload)
+            self._logger.debug("retried the kept commands, %d still waiting", len(self._undelivered))
             if self._undelivered:
                 self._arm_retry_locked()
 
@@ -975,7 +1008,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             return (None, )
 
         if gcode == "M141" and self.heaterMode != "off":
-            self._logger.debug("__init__: hook_gcode_sending phase=[{}] cmd=[{}] cmd_type=[{}] gcode=[{}]".format(phase, cmd, cmd_type, gcode))
+            self._logger.debug("__init__: hook_gcode_sending phase=[%s] cmd=[%s] cmd_type=[%s] gcode=[%s]", phase, cmd, cmd_type, gcode)
             value = self._parse_s(cmd)
             if value is None or self._refusal("set_target") is not None:
                 return None

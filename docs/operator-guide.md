@@ -161,7 +161,17 @@ Readings reach OctoPrint only while a printer is connected and reporting tempera
 
 ## Logs
 
-The plugin writes to its own log file, `plugin_mqttchambertemperature.log`, in OctoPrint's logs folder (Settings → Logs). It rotates daily and keeps 3 old files. Its lines do not appear in `octoprint.log`. The default level is INFO. To change it, open Settings → Logging and set `octoprint.plugins.mqttchambertemperature` to DEBUG; it takes effect at once, needs no restart and is kept across restarts. The print-end shutoff logs `print ended [<event>], turning chamber heater off`.
+The plugin writes to its own log file, `plugin_mqttchambertemperature.log`, in OctoPrint's logs folder (Settings → Logs). It is rotated at 5 MB and keeps 3 rotated files, so it takes 20 MB at most. A rotated file not written to for 30 days is removed when OctoPrint starts. Its lines do not appear in `octoprint.log`. The default level is INFO. To change it, open Settings → Logging and set `octoprint.plugins.mqttchambertemperature` to DEBUG; it takes effect at once, needs no restart and is kept across restarts.
+
+At INFO the log names what the plugin does by itself:
+
+- `print ended [<event>], turning chamber heater off`
+- `print ended, exhaust fan runs on at <percent>% for <minutes> minutes`, then `exhaust fan run-on ended, sending the off`
+- `shutting down, exhaust fan run-on cancelled and nothing sent`
+
+A command still waiting for the broker when OctoPrint stops is lost. The log then warns `shutting down, commands never delivered are dropped`, with each topic and its payload. If the heater's off is among them, switch the heater off yourself.
+
+At DEBUG it also names every MQTT message received, every command sent, every retry, and each API or helper command with its answer.
 
 ## Troubleshooting
 

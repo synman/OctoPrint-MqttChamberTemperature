@@ -45,6 +45,10 @@ Only to run the tests: `pytest` and the other packages in `requirements-dev.txt`
 
 Full settings reference, heater behavior and troubleshooting: [Operator Guide](docs/operator-guide.md).
 
+## Log
+
+The plugin writes its own file, `plugin_mqttchambertemperature.log`, in OctoPrint's logs folder. The file is rotated at 5 MB and 3 rotated files are kept, so the log takes 20 MB at most. A rotated file not written to for 30 days is removed when OctoPrint starts. To see every message and command, set `octoprint.plugins.mqttchambertemperature` to DEBUG under Settings → Logging. It takes effect at once.
+
 ## Screenshots
 
 <img width="430" alt="Screenshot 2024-01-02 at 3 33 09 AM" src="https://github.com/synman/OctoPrint-MqttChamberTemperature/assets/1299716/f483b6dc-27bd-4d91-a873-d530db5e4fd8">
