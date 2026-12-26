@@ -199,8 +199,10 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         self._logger.debug("__init__: on_startup")
         self._load_config()
 
+    # subscribing waits for this step: in on_startup the MQTT plugin is still connecting, and it can miss a topic added then
     def on_after_startup(self):
         self._logger.debug("__init__: on_after_startup")
+        self._subscribe_topics()
         self._warn_without_mqtt()
 
     def _load_config(self):
@@ -264,8 +266,10 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
         self._fan_source = source
         self._load_readings(readers)
         self._readers = readers
+
+    def _subscribe_topics(self):
         if self.mqtt_subscribe is not None:
-            for topic in readers:
+            for topic in self._readers:
                 self._subscribe(topic)
 
     def _warn_without_mqtt(self):
@@ -315,6 +319,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             self._logger.debug("unsubscribed from all topics")
 
         self._load_config()
+        self._subscribe_topics()
         self._warn_without_mqtt()
         self._reconcile_kept(before)
 

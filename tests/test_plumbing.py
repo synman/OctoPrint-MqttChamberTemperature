@@ -255,9 +255,11 @@ def test_a_command_before_on_after_startup_is_taken():
     assert mqtt.published == [("t/target", "55"), ("t/fan", "100")]
 
 
-def test_the_two_startup_steps_subscribe_each_topic_once():
+def test_topics_are_subscribed_once_and_only_after_startup():
+    # OctoPrint-MQTT is still connecting during on_startup and can miss a topic that is added then
     mqtt = FakeMqtt()
     rig = start_like_octoprint({"mqttTempTopic": "t/temp"}, mqtt)
+    assert mqtt.subscribed == []
     rig.plugin.on_after_startup()
     assert [topic for topic, _ in mqtt.subscribed] == ["t/temp"]
 

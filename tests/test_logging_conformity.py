@@ -319,7 +319,7 @@ def _bad_payload(running):
 
 def _refused_subscribe(running):
     running.mqtt.fail_topics.add("t/temp")
-    running.plugin._load_config()
+    running.plugin._subscribe_topics()
 
 
 def _raising_publish(running):
