@@ -66,7 +66,7 @@ The fix, `db68ac7` and `4a77f37` on `devel`, reads them in `on_startup`, before 
 
 The early command ran at 19:39 EST on 0.1.0rc1 and at 21:42 EST on `4a77f37`. All five checks then passed on `4a77f37` too, at 22:04 EST. No release holds the fix yet.
 
-The plugin still subscribes to its topics about a second after the first answer, on both builds, because the MQTT plugin is connecting until then. A sensor message sent in that second is missed and the next one is taken.
+The plugin still subscribes to its topics about a second after the first answer, on both builds. It does that in `on_after_startup`, since a topic added while the MQTT plugin is still connecting can be missed for good. A sensor message sent in that second is missed and the next one is taken.
 
 ## Run it again
 
