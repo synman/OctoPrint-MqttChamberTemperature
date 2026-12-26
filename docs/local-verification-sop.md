@@ -61,11 +61,11 @@ Create a user, then start the broker, a subscriber and OctoPrint, each in its ow
 ```bash
 venv/bin/octoprint --basedir base user add admin --password <pw> --admin
 mosquitto -p 18883
-script -q mqtt.log mosquitto_sub -p 18883 -v -t 'test/chamber/#'
+script -q -t 0 mqtt.log mosquitto_sub -p 18883 -v -t 'test/chamber/#'
 venv/bin/octoprint --basedir base serve --host 127.0.0.1 --port 15000
 ```
 
-`script` runs the subscriber on a terminal, so messages appear live and are saved to `mqtt.log` (macOS syntax; on Linux use `script -q -c "mosquitto_sub ..." mqtt.log`).
+`script` runs the subscriber on a terminal, so messages appear live and are saved to `mqtt.log` (macOS syntax; on Linux use `script -q -f -c "mosquitto_sub ..." mqtt.log`). Keep `-t 0`, or `-f` on Linux: without it macOS writes the file only every 30 seconds, so a message looks late and the last ones are lost when `script` is killed.
 
 Expected: `curl -H "X-Api-Key: <KEY>" http://127.0.0.1:15000/api/version` returns the server version. `base/logs/octoprint.log` lists `MQTT Chamber Temperature` and `Connected to mqtt broker`. `base/logs/plugin_mqttchambertemperature.log` exists.
 
