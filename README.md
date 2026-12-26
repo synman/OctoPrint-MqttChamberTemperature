@@ -115,7 +115,7 @@ curl -s -X POST -H "X-Api-Key: <api-key>" -H "Content-Type: application/json" \
 | `octoprint_mqttchambertemperature/static/js/mqttchambertemperature_settings.js` | Settings page view model and notifications |
 | `setup.py` | Packaging; `plugin_version` is the release version |
 | `tests/` | Test suite; see `requirements-dev.txt` |
-| `docs/` | Operator guide, verification SOP, release runbook |
+| `docs/` | Operator guide, verification SOP, release runbook, [rig proof for 0.1.0rc1](docs/verification-0.1.0-rig.md) |
 
 ## Contributing
 
