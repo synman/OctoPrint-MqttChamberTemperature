@@ -4,7 +4,7 @@ import octoprint.plugin
 
 import octoprint_mqttchambertemperature as m
 
-from conftest import FakeMqtt, deliver, make_plugin
+from conftest import FakeMqtt, deliver, make_plugin, save_settings
 
 TEMP = "t/temp"
 STATE = "t/state"
@@ -235,3 +235,42 @@ def test_json_parsing_without_a_path_logs_and_keeps_last_value(caplog):
     deliver(rig.plugin, TEMP, b'{"t": 31.5}')
     assert rig.plugin.last_chamber_temp == 0.0
     assert "no jsonpath configured" in caplog.text
+
+
+def start_like_octoprint(settings, mqtt):
+    """A plugin at the moment OctoPrint takes its first request: on_startup has run, on_after_startup has not."""
+    rig = make_plugin(settings, mqtt=mqtt, started=False)
+    rig.plugin.on_startup("127.0.0.1", 5000)
+    return rig
+
+
+def test_a_command_before_on_after_startup_is_taken():
+    mqtt = FakeMqtt()
+    rig = start_like_octoprint({
+        "heaterMode": "thermostat", "mqttTargetTopic": "t/target",
+        "fanEnabled": True, "fanIndex": 3, "fanSetTopic": "t/fan",
+    }, mqtt)
+    assert rig.plugin.hook_gcode_sending(None, "sending", "M141 S55", None, "M141") == (None, )
+    assert rig.plugin.hook_gcode_sending(None, "sending", "M106 P3 S255", None, "M106") == (None, )
+    assert mqtt.published == [("t/target", "55"), ("t/fan", "100")]
+
+
+def test_the_two_startup_steps_subscribe_each_topic_once():
+    mqtt = FakeMqtt()
+    rig = start_like_octoprint({"mqttTempTopic": "t/temp"}, mqtt)
+    rig.plugin.on_after_startup()
+    assert [topic for topic, _ in mqtt.subscribed] == ["t/temp"]
+
+
+def test_the_missing_mqtt_notice_waits_until_the_server_is_up():
+    rig = start_like_octoprint({}, None)
+    assert rig.pm.messages == []
+    rig.plugin.on_after_startup()
+    assert [data["text"] for _, data in rig.pm.messages] == ["MQTT Plugin does not appear to be installed."]
+
+
+def test_a_settings_save_repeats_the_missing_mqtt_notice():
+    rig = make_plugin({}, mqtt=None)
+    rig.pm.messages.clear()
+    save_settings(rig.plugin, {})
+    assert [data["text"] for _, data in rig.pm.messages] == ["MQTT Plugin does not appear to be installed."]

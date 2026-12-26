@@ -582,7 +582,7 @@ def test_saving_a_mode_without_readback_makes_the_shown_target_the_commanded_one
     heat_to(rig, 55)
     assert rig.plugin.last_chamber_temp_target == 0.0
     rig.plugin._settings.data["targetReadTopic"] = ""
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     assert rig.plugin.last_chamber_temp_target == 55.0
 
 
@@ -601,7 +601,7 @@ def test_helper_state_undelivered_flags_only_the_current_topics():
     assert rig.plugin.helper_state()["heater"]["undelivered"] is True
     assert rig.plugin.helper_state()["fan"]["undelivered"] is False
     rig.plugin._settings.data.update(heaterMode="off")
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     assert rig.plugin.helper_state()["heater"]["undelivered"] is False
 
 
@@ -664,7 +664,7 @@ def test_explicit_command_to_another_topic_sends_the_stored_off_first():
     factory = Factory(rig.plugin)
     rig.plugin.on_event(Events.PRINT_DONE, {})
     rig.plugin._settings.data.update(fanSetTopic=FSET2)
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     send(rig, "M106 P1 S128", "M106")
     assert rig.mqtt.published == [(FSET, "100"), (FSET, "0"), (FSET2, "50")]
     assert factory.timers[0].cancelled is True
@@ -683,7 +683,7 @@ def test_new_run_on_on_another_topic_ends_the_old_one_first():
     factory = Factory(rig.plugin)
     rig.plugin.on_event(Events.PRINT_DONE, {})
     rig.plugin._settings.data.update(fanSetTopic=FSET2)
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     rig.plugin.on_event(Events.PRINT_DONE, {})
     assert rig.mqtt.published == [(FSET, "100"), (FSET, "0"), (FSET2, "100")]
     assert factory.timers[0].cancelled is True
@@ -720,7 +720,7 @@ def test_run_on_minutes_limits(raw, seconds):
 def test_settings_save_rebuilds_all_fan_settings_together():
     rig = make_plugin(fan_settings(fanRunOnMinutes=10, fanRunOnPercent=30))
     rig.plugin._settings.data.update(fanRunOnPercent=70, fanRunOnMinutes=4)
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     assert rig.plugin.fanRunOnPercent == 70
     assert rig.plugin.fanRunOnMinutes == 4
 
@@ -784,7 +784,7 @@ def test_reading_with_a_changed_topic_drops_its_value():
     rig = make_plugin(dict(readings=[dict(key="h", label="H", topic="a", field="", fahrenheit=False)]))
     rig.plugin._readings["h"] = (45.0, 1.0)
     rig.plugin._settings.data["readings"] = [dict(key="h", label="H", topic="b", field="", fahrenheit=False)]
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     assert "h" not in rig.plugin._readings
 
 
@@ -792,7 +792,7 @@ def test_reading_with_a_changed_json_path_drops_its_value():
     rig = make_plugin(dict(readings=[dict(key="h", label="H", topic="a", field="$.x", fahrenheit=False)]))
     rig.plugin._readings["h"] = (45.0, 1.0)
     rig.plugin._settings.data["readings"] = [dict(key="h", label="H", topic="a", field="$.y", fahrenheit=False)]
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     assert "h" not in rig.plugin._readings
 
 
@@ -800,7 +800,7 @@ def test_reading_with_a_changed_fahrenheit_flag_drops_its_value():
     rig = make_plugin(dict(readings=[dict(key="h", label="H", topic="a", field="", fahrenheit=False)]))
     rig.plugin._readings["h"] = (45.0, 1.0)
     rig.plugin._settings.data["readings"] = [dict(key="h", label="H", topic="a", field="", fahrenheit=True)]
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     assert "h" not in rig.plugin._readings
 
 
@@ -808,7 +808,7 @@ def test_reading_with_only_a_label_change_keeps_its_value():
     rig = make_plugin(dict(readings=[dict(key="h", label="H", topic="a", field="", fahrenheit=False)]))
     rig.plugin._readings["h"] = (45.0, 1.0)
     rig.plugin._settings.data["readings"] = [dict(key="h", label="Humidity", topic="a", field="", fahrenheit=False)]
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     assert rig.plugin._readings["h"] == (45.0, 1.0)
 
 
@@ -835,7 +835,7 @@ def test_stale_custom_value_is_removed_from_the_printer_record():
     assert "exhaust" in comm.last_temperature.custom
 
     rig.plugin._settings.data["fanStateTopic"] = ""
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     comm.apply(rig.plugin.on_temperatures_received(comm, {}))
     assert "exhaust" not in comm.last_temperature.custom
 
@@ -848,7 +848,7 @@ def test_stale_reading_is_removed_when_the_reading_is_removed():
     assert "h" in comm.last_temperature.custom
 
     rig.plugin._settings.data["readings"] = []
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     comm.apply(rig.plugin.on_temperatures_received(comm, {}))
     assert "h" not in comm.last_temperature.custom
 
@@ -859,7 +859,7 @@ def test_key_the_printer_reports_this_line_is_never_removed():
     deliver(rig.plugin, "fan/state", b"40")
     comm.apply(rig.plugin.on_temperatures_received(comm, {}))
     rig.plugin._settings.data["fanStateTopic"] = ""
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     comm.last_temperature.set_custom("exhaust", actual=7, target=None)
     rig.plugin.on_temperatures_received(comm, {"exhaust": (7, None)})
     assert comm.last_temperature.custom["exhaust"] == (7, None)
@@ -875,7 +875,7 @@ def test_a_record_of_the_wrong_shape_is_ignored_and_the_key_is_kept_for_later():
         last_temperature = object()
 
     rig.plugin._settings.data["fanStateTopic"] = ""
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     rig.plugin.on_temperatures_received(Broken(), {})
     assert "exhaust" in rig.plugin._injected
 
@@ -886,7 +886,7 @@ def test_removed_key_leaves_the_injected_set():
     deliver(rig.plugin, "fan/state", b"40")
     comm.apply(rig.plugin.on_temperatures_received(comm, {}))
     rig.plugin._settings.data["fanStateTopic"] = ""
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     rig.plugin.on_temperatures_received(comm, {})
     assert rig.plugin._injected == set()
 

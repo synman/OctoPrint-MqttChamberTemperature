@@ -193,9 +193,17 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             fanRunOnPercent = 100
         )
 
+    # runs before the server takes its first request: on_after_startup comes later, and until the settings are read
+    # an M141 or a fan command would pass to the printer unseen
+    def on_startup(self, host, port):
+        self._logger.debug("__init__: on_startup")
+        self._load_config()
+
     def on_after_startup(self):
         self._logger.debug("__init__: on_after_startup")
+        self._warn_without_mqtt()
 
+    def _load_config(self):
         self.mqttTempTopic = self._settings.get(["mqttTempTopic"])
         self.mqttStateTopic = self._settings.get(["mqttStateTopic"])
         self.mqttRequestedStateTopic = self._settings.get(["mqttRequestedStateTopic"])
@@ -260,6 +268,7 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             for topic in readers:
                 self._subscribe(topic)
 
+    def _warn_without_mqtt(self):
         if self.mqtt_publish is None or self.mqtt_subscribe is None or self.mqtt_unsubscribe is None:
             self._logger.warning("MQTT plugin does not appear to be installed")
 
@@ -270,7 +279,6 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
                                                                             hide=True,
                                                                             delay=10000,
                                                                             notify_type="notice"))
-            return
 
 
     def get_settings_version(self):
@@ -306,7 +314,8 @@ class MqttChamberTempPlugin(octoprint.plugin.SettingsPlugin,
             self.mqtt_unsubscribe(self.on_mqtt_subscription)
             self._logger.debug("unsubscribed from all topics")
 
-        self.on_after_startup()
+        self._load_config()
+        self._warn_without_mqtt()
         self._reconcile_kept(before)
 
     # what a kept command must still mean after a save: the heater and fan topics, and the payloads each would use

@@ -126,7 +126,7 @@ class FakePluginManager(object):
         self.messages.append((identifier, data))
 
 
-def make_plugin(settings=None, mqtt=_AUTO, printer=None):
+def make_plugin(settings=None, mqtt=_AUTO, printer=None, started=True):
     if mqtt is _AUTO:
         mqtt = FakeMqtt()
     if printer is None:
@@ -142,7 +142,10 @@ def make_plugin(settings=None, mqtt=_AUTO, printer=None):
     plugin._printer = printer
     plugin._plugin_manager = pm
     plugin._identifier = "mqttchambertemperature"
-    plugin.on_after_startup()
+    if started:
+        # the order OctoPrint calls them in
+        plugin.on_startup("127.0.0.1", 5000)
+        plugin.on_after_startup()
     return Rig(plugin, mqtt, printer, pm)
 
 

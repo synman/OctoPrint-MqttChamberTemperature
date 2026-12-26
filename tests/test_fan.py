@@ -247,7 +247,7 @@ def test_disabled_by_settings_save_still_turns_the_fan_off():
     rig, timers = timed_rig(fanRunOnMinutes=10)
     rig.plugin.on_event(Events.PRINT_DONE, {})
     rig.plugin._settings.data["fanEnabled"] = False
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     timers[0].fire()
     assert payloads(rig) == ["100", "0"]
 
@@ -256,7 +256,7 @@ def test_run_on_off_goes_to_topic_and_payload_stored_at_start():
     rig, timers = timed_rig(fanRunOnMinutes=10, fanPayload="onoff", fanOffValue="OFF")
     rig.plugin.on_event(Events.PRINT_DONE, {})
     rig.plugin._settings.data.update(fanSetTopic="f/other", fanPayload="percent")
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     timers[0].fire()
     assert rig.mqtt.published == [(SET, "on"), (SET, "OFF")]
 
@@ -265,7 +265,7 @@ def test_run_on_off_survives_a_settings_save_that_moves_the_topic():
     rig, timers = timed_rig(fanRunOnMinutes=10)
     rig.plugin.on_event(Events.PRINT_DONE, {})
     rig.plugin._settings.data["fanSetTopic"] = "f/other"
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     rig.plugin.on_event(Events.PRINT_STARTED, {})
     assert rig.mqtt.published == [(SET, "100"), (SET, "0")]
 
@@ -273,7 +273,7 @@ def test_settings_save_keeps_a_running_run_on():
     rig, timers = timed_rig(fanRunOnMinutes=10)
     rig.plugin.on_event(Events.PRINT_DONE, {})
     rig.plugin._settings.data["fanRunOnPercent"] = 50
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     assert not timers[0].cancelled
     timers[0].fire()
     assert payloads(rig) == ["100", "0"]
@@ -583,7 +583,7 @@ def test_state_read_is_dropped_when_the_state_topic_changes():
     deliver(rig.plugin, STATE, b"on")
     assert "exhaust" in temps(rig)
     rig.plugin._settings.data["fanStateTopic"] = "f/state2"
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     assert "exhaust" not in temps(rig)
 
 
@@ -591,7 +591,7 @@ def test_state_read_is_dropped_when_the_state_field_changes():
     rig = make_plugin(fan_settings(fanStateTopic=STATE, fanStateField="$.pct"))
     deliver(rig.plugin, STATE, b'{"pct": 40}')
     rig.plugin._settings.data["fanStateField"] = "$.other"
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     assert "exhaust" not in temps(rig)
 
 
@@ -599,8 +599,8 @@ def test_state_read_is_dropped_when_the_reader_goes_away_and_kept_on_an_unrelate
     rig = make_plugin(fan_settings(fanStateTopic=STATE))
     deliver(rig.plugin, STATE, b"on")
     rig.plugin._settings.data["fanRunOnPercent"] = 50
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     assert "exhaust" in temps(rig)
     rig.plugin._settings.data["fanEnabled"] = False
-    rig.plugin.on_after_startup()
+    rig.plugin._load_config()
     assert "exhaust" not in temps(rig)

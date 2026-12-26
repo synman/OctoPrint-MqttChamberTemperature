@@ -54,7 +54,7 @@ SILENT_BY_DESIGN = {
 }
 # Callbacks with no log call of their own. name: reason.
 QUIET_CALLBACKS = {
-    "initialize": "it sets the log handler up; on_after_startup writes the first line",
+    "initialize": "it sets the log handler up; on_startup writes the first line",
     "is_api_protected": "answers a fixed value",
     "get_api_commands": "answers a fixed value",
     "get_update_information": "answers a fixed dictionary",
@@ -319,7 +319,7 @@ def _bad_payload(running):
 
 def _refused_subscribe(running):
     running.mqtt.fail_topics.add("t/temp")
-    running.plugin.on_after_startup()
+    running.plugin._load_config()
 
 
 def _raising_publish(running):
